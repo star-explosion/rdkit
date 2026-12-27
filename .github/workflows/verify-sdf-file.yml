@@ -1,0 +1,138 @@
+name: Compare SDF and gzip file exports with allNumeric
+on:
+  push:
+    branches: ['verify/sdf-file-9b38593']
+permissions:
+  contents: read
+jobs:
+  write:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas: ['pandas>=2.3,<3','pandas>=3.1,<4']
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      PYTHONDONTWRITEBYTECODE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9b3859316c65cf1fa4be2512afad373b8ae0b451
+          path: source
+          fetch-depth: 2
+          sparse-checkout: |
+            rdkit/Chem
+            Data/NCI
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check exact parent and Python source
+        run: |
+          git -C source log -2 --format=%H
+          test "$(git -C source rev-parse HEAD)" = 9b3859316c65cf1fa4be2512afad373b8ae0b451
+          test "$(git -C source rev-parse HEAD^)" = bb36b928669f59f8b7824c4af3a5ae389a816af3
+          git -C source diff --check HEAD^ HEAD
+          git -C source diff HEAD^ HEAD
+          git -C source show HEAD^:rdkit/Chem/PandasTools.py > old.py
+          python -m pip install rdkit '${{ matrix.pandas }}' ipython openpyxl xlsxwriter
+          python - <<'PY'
+          from pathlib import Path
+          import shutil
+          from rdkit import Chem
+          for name in ['PandasTools.py','PandasPatcher.py']:
+              shutil.copyfile(Path('source/rdkit/Chem',name),Path(Chem.__file__).parent/name)
+          PY
+      - name: Run the upstream PandasTools tests before and after
+        run: |
+          python -u - <<'PY'
+          from pathlib import Path
+          import shutil,sys,subprocess
+          from rdkit import Chem
+          src=Path('source/rdkit/Chem')
+          for f in (Path('old.py'),src/'PandasTools.py'):
+              print('CONTROL testing',f)
+              shutil.copyfile(f,Path(Chem.__file__).parent/'PandasTools.py')
+              subprocess.run([sys.executable,'-B','-c',"""
+          import runpy
+          from pathlib import Path
+          from rdkit import RDConfig
+          RDConfig.RDCodeDir = str(Path('source/rdkit').resolve())
+          from rdkit.Chem import PandasTools
+          assert Path(PandasTools.__file__).read_bytes()==Path('%s').read_bytes()
+          runpy.run_path('source/rdkit/Chem/UnitTestPandasTools.py',run_name='__main__')
+          """ % f],check=True)
+          PY
+      - name: Check exact output and time complete writes to disk
+        run: |
+          python -u - <<'PY'
+          import ast, io, os, statistics, sys, time
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          import rdkit
+          from rdkit.Chem import PandasTools as PT
+          from rdkit.Chem import Descriptors
+          from rdkit import RDConfig, Chem
+          src=Path("source/rdkit/Chem")
+          assert Path(PT.__file__).read_bytes()==(src/"PandasTools.py").read_bytes()
+          print("ENV",sys.version,rdkit.__version__,pd.__version__,np.__version__,flush=True)
+          def original():
+              text=Path("old.py").read_text()
+              node=next(n for n in ast.parse(text).body if isinstance(n,ast.FunctionDef) and n.name=="WriteSDF")
+              scope=vars(PT).copy()
+              exec(compile(ast.Module(body=[node],type_ignores=[]),"old.py","exec"),scope)
+              return scope["WriteSDF"]
+          before=original()
+          after=PT.WriteSDF
+          def run(fn,table,**kw):
+              buf=io.StringIO()
+              fn(table,buf,**kw)
+              return buf.getvalue().encode('utf-8')
+          import gzip, random
+          rng=random.Random(723)
+          nci=PT.LoadSDF('source/Data/NCI/first_200.props.sdf')
+          raw=PT.LoadSDF(str(src/'test_data/pandas_load.sdf.gz'))
+          assert len(raw)==13 and len(nci)==200
+          print('CPU', next(row for row in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in row))
+          def descriptors(frame):
+              mols=frame[['ROMol']].reset_index(drop=True)
+              data=pd.DataFrame([Descriptors.CalcMolDescriptors(mol) for mol in mols.ROMol])
+              return pd.concat([mols,data],axis=1)
+          def compare(label,df,opts,count=12):
+              ref=run(before,df,**opts)
+              assert ref==run(after,df,**opts)
+              assert ref.count(b'$$$$')==len(df)
+              for suffix in ['.sdf','.sdf.gz']:
+                  dest=Path('sample'+suffix)
+                  def write(f):
+                      start=time.perf_counter_ns()
+                      f(df,str(dest),**opts)
+                      ms=(time.perf_counter_ns()-start)/1e6
+                      data=dest.read_bytes()
+                      if suffix.endswith('.gz'):
+                          data=gzip.decompress(data)
+                      assert data==ref,(label,df.shape,suffix,len(data),len(ref))
+                      dest.unlink()
+                      return ms
+                  for f in (before,after):
+                      write(f)
+                  times={before:[],after:[]}
+                  order=[(before,after),(after,before)]*(count//2)
+                  rng.shuffle(order)
+                  for pair in order:
+                      for f in pair:
+                          times[f].append(write(f))
+                  a,b=map(statistics.median,times.values())
+                  wins=sum(x>y for x,y in zip(*times.values()))
+                  print('RESULT',label,suffix,df.shape,len(ref),'bytes',round(a,3),round(b,3),'ms ratio',round(a/b,3),'wins',wins,'of',count)
+                  if label=='NCI_desc':
+                      print('TIMES',suffix,[[round(t,3) for t in ts] for ts in times.values()])
+          compare('fixture',raw,dict(allNumeric=True))
+          compare('small_desc',descriptors(raw),dict(allNumeric=True))
+          compare('NCI',nci,dict(allNumeric=True))
+          compare('NCI_desc',descriptors(nci),dict(allNumeric=True))
+          compare('explicit_control',raw,dict(allNumeric=False,properties=['ID']))
+          print('CONTROL 260 files compared as SDF bytes after decompression where applicable')
+          PY
