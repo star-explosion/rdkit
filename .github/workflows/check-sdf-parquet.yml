@@ -1,0 +1,183 @@
+name: Check SDF tags across nullable and Arrow-backed Parquet columns
+on:
+  push:
+    branches: ['verify/sdf-parquet-30251e0']
+permissions:
+  contents: read
+jobs:
+  write:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas: ['pandas>=2.3,<3','pandas>=3.1,<4']
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      PYTHONDONTWRITEBYTECODE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 30251e0fe27e277ca7bde2997af684b65c932603
+          path: source
+          fetch-depth: 2
+          sparse-checkout: |
+            rdkit/Chem
+            Data/NCI
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check exact parent and Python source
+        run: |
+          git -C source log -2 --format=%H
+          test "$(git -C source rev-parse HEAD)" = 30251e0fe27e277ca7bde2997af684b65c932603
+          test "$(git -C source rev-parse HEAD^)" = 5d02c270e43ee4ed26cb16a37e06096587a721b4
+          git -C source diff --check HEAD^ HEAD
+          git -C source diff HEAD^ HEAD
+          git -C source show HEAD^:rdkit/Chem/PandasTools.py > old.py
+          python -m pip install rdkit==2026.9.3 pyarrow==27.0.0 '${{ matrix.pandas }}' ipython openpyxl xlsxwriter
+          python - <<'PY'
+          from pathlib import Path
+          import shutil
+          from rdkit import Chem
+          for name in ['PandasTools.py','PandasPatcher.py']:
+              shutil.copyfile(Path('source/rdkit/Chem',name),Path(Chem.__file__).parent/name)
+          PY
+      - name: Run the upstream PandasTools tests before and after
+        run: |
+          python -u - <<'PY'
+          from pathlib import Path
+          import shutil,sys,subprocess
+          from rdkit import Chem
+          src=Path('source/rdkit/Chem')
+          for f in (Path('old.py'),src/'PandasTools.py'):
+              print('CONTROL testing',f)
+              shutil.copyfile(f,Path(Chem.__file__).parent/'PandasTools.py')
+              subprocess.run([sys.executable,'-B','-c',"""
+          import runpy
+          from pathlib import Path
+          from rdkit import RDConfig
+          RDConfig.RDCodeDir = str(Path('source/rdkit').resolve())
+          from rdkit.Chem import PandasTools
+          assert Path(PandasTools.__file__).read_bytes()==Path('%s').read_bytes()
+          runpy.run_path('source/rdkit/Chem/UnitTestPandasTools.py',run_name='__main__')
+          """ % f],check=True)
+          PY
+      - name: Check exact output and read back fields after column updates
+        run: |
+          python -u - <<'PY'
+          import ast, io, os, statistics, sys, time
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          import rdkit
+          from rdkit.Chem import PandasTools as PT
+          from rdkit.Chem import Descriptors
+          from rdkit import RDConfig, Chem
+          src=Path("source/rdkit/Chem")
+          assert Path(PT.__file__).read_bytes()==(src/"PandasTools.py").read_bytes()
+          print("ENV",sys.version,rdkit.__version__,pd.__version__,np.__version__,flush=True)
+          def original():
+              text=Path("old.py").read_text()
+              node=next(n for n in ast.parse(text).body if isinstance(n,ast.FunctionDef) and n.name=="WriteSDF")
+              scope=vars(PT).copy()
+              exec(compile(ast.Module(body=[node],type_ignores=[]),"old.py","exec"),scope)
+              return scope["WriteSDF"]
+          before=original()
+          after=PT.WriteSDF
+          def run(fn,table,**kw):
+              buf=io.StringIO()
+              fn(table,buf,**kw)
+              return buf.getvalue().encode('utf-8')
+          import gzip, random
+          rng=random.Random(723)
+          nci=PT.LoadSDF('source/Data/NCI/first_200.props.sdf')
+          import pyarrow as pa
+          import pyarrow.parquet as pq
+          import gzip
+          from datetime import date
+          from decimal import Decimal
+          print("ENV pyarrow",pa.__version__)
+          table=pa.table({
+              'compound_id':pa.array([1101,1102,1103],type=pa.int64()),
+              'label':pa.array(['s1','s2','s3'],type=pa.string()),
+              'count':pa.array([1,None,-3],type=pa.int16()),
+              'flag':pa.array([True,None,False],type=pa.bool_()),
+              'large':pa.array([2**63+7,0,None],type=pa.uint64()),
+              'weight':pa.array([None,.125,1.25],type=pa.float32()),
+              'observed':pa.array([date(2001,3,4),None,date(2001,8,9)],type=pa.date32()),
+              'ratio':pa.array([-0.,3.125e-10,None],type=pa.float64()),
+              'fixed':pa.array([Decimal('1.50'),None,Decimal('3.00')],type=pa.decimal128(9,2)),
+              'digit_text':pa.array(['1','3','10'],type=pa.string()),
+          })
+          pq.write_table(table,'input.parquet')
+          mols=list(PT.LoadSDF(str(src/'test_data/pandas_load.sdf.gz')).ROMol[:3])
+          assert len(mols)==3
+          class Tracked(pd.DataFrame):
+              reads=0
+              @property
+              def dtypes(self):
+                  if sys._getframe(1).f_code in (before.__code__,after.__code__):
+                      self.reads+=1
+                  return super().dtypes
+          def write(fn,df,mode,args):
+              df.reads=0
+              if mode=='stream':
+                  data=run(fn,df,**args)
+              else:
+                  p=Path('one.'+mode)
+                  fn(df,str(p),**args)
+                  data=gzip.decompress(p.read_bytes()) if mode.endswith('gz') else p.read_bytes()
+              return data,df.reads
+          for backend in ['numpy_nullable','pyarrow']:
+              df=pd.read_parquet('input.parquet',dtype_backend=backend)
+              print('INPUT',backend,df.dtypes.astype(str).to_dict())
+              df.insert(1,'mol',mols)
+              df.index=['entry-2','entry-0','entry-1']
+              for order in ('original','reversed'):
+                  frame=Tracked(df if order=='original' else df.iloc[:,::-1])
+                  numeric={'compound_id','count','large','weight','ratio'}
+                  for step in ('initial','replace','drop','restore'):
+                      if step=='replace':
+                          frame['count']=df['digit_text']
+                          frame['digit_text']=df['count']
+                          numeric.remove('count')
+                          numeric.add('digit_text')
+                      if step=='drop':
+                          frame.drop(columns=['large'],inplace=True)
+                          numeric.remove('large')
+                      if step=='restore':
+                          frame.insert(0,'large',df['large'])
+                          frame['count']=df['count']
+                          frame['digit_text']=df['digit_text']
+                          numeric={'compound_id','count','large','weight','ratio'}
+                      tags=[name for name in frame if name in numeric]
+                      snapshot=frame.copy(deep=True)
+                      total=0
+                      props=['label']
+                      for mode in ('stream','sdf','sdf.gz'):
+                          for title in (None,'RowID','compound_id'):
+                              for force in (False,True):
+                                  opts=dict(molColName='mol',idName=title,forceV3000=force)
+                                  ref,n_explicit=write(before,frame,mode,dict(opts,allNumeric=False,properties=props+tags))
+                                  opts.update(allNumeric=True,properties=props)
+                                  first,n_before=write(before,frame,mode,opts)
+                                  second,n_after=write(after,frame,mode,opts)
+                                  assert first==second==ref,(backend,order,step,mode,title,force,tags)
+                                  assert n_explicit==0 and n_before>1 and n_after==1,(n_explicit,n_before,n_after)
+                                  assert props==['label']
+                                  exported=list(Chem.ForwardSDMolSupplier(io.BytesIO(second),removeHs=False))
+                                  assert len(exported)==3 and all(m is not None for m in exported)
+                                  for i,m in enumerate(exported):
+                                      names=list(m.GetPropNames())
+                                      assert names==['label']+[key for key in tags if key!=title],(names,tags)
+                                      if title is not None:
+                                          name=frame.index[i] if title=='RowID' else frame[title].iloc[i]
+                                          assert m.GetProp('_Name')==str(name)
+                                      if i==0 and 'large' in tags:
+                                          assert m.GetProp('large')==str(2**63+7)
+                                  total+=1
+                      pd.testing.assert_frame_equal(frame,snapshot,check_frame_type=False)
+                      print('MATCH',backend,order,step,total,'exports and tag order, dtypes calls',n_before,n_after)
+          PY
