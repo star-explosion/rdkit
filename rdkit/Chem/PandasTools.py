@@ -449,9 +449,10 @@ def WriteSDF(df, out, molColName='ROMol', idName=None, properties=None, allNumer
   else:
     properties = list(properties)
   if allNumeric:
+    dtypes = df.dtypes
     properties.extend([
-      dt for dt in df.dtypes.keys()
-      if pd.api.types.is_float_dtype(df.dtypes[dt]) or pd.api.types.is_integer_dtype(df.dtypes[dt])
+      dt for dt in dtypes.keys()
+      if pd.api.types.is_float_dtype(dtypes[dt]) or pd.api.types.is_integer_dtype(dtypes[dt])
     ])
 
   if molColName in properties:
