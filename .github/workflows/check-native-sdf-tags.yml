@@ -1,0 +1,162 @@
+name: Check real native SDF tags, dtype calls and complete load-export costs
+on:
+  push:
+    branches: ['verify/native-sdf-tags-30251e0']
+permissions:
+  contents: read
+jobs:
+  write:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas: ['pandas==2.3.3','pandas==3.1.2']
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      PYTHONDONTWRITEBYTECODE: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 30251e0fe27e277ca7bde2997af684b65c932603
+          path: source
+          fetch-depth: 2
+          sparse-checkout: |
+            rdkit/Chem
+            Data/NCI
+            Docs/Book/data
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Check exact parent and Python source
+        run: |
+          git -C source log -2 --format=%H
+          test "$(git -C source rev-parse HEAD)" = 30251e0fe27e277ca7bde2997af684b65c932603
+          test "$(git -C source rev-parse HEAD^)" = 5d02c270e43ee4ed26cb16a37e06096587a721b4
+          git -C source diff --check HEAD^ HEAD
+          git -C source diff HEAD^ HEAD
+          git -C source show HEAD^:rdkit/Chem/PandasTools.py > old.py
+          python -m pip install rdkit==2026.9.3 '${{ matrix.pandas }}' ipython openpyxl xlsxwriter
+          python - <<'PY'
+          from pathlib import Path
+          import shutil
+          from rdkit import Chem
+          for name in ['PandasTools.py','PandasPatcher.py']:
+              shutil.copyfile(Path('source/rdkit/Chem',name),Path(Chem.__file__).parent/name)
+          PY
+      - name: Run the upstream PandasTools tests before and after
+        run: |
+          python -u - <<'PY'
+          from pathlib import Path
+          import shutil,sys,subprocess
+          from rdkit import Chem
+          src=Path('source/rdkit/Chem')
+          for f in (Path('old.py'),src/'PandasTools.py'):
+              print('CONTROL testing',f)
+              shutil.copyfile(f,Path(Chem.__file__).parent/'PandasTools.py')
+              subprocess.run([sys.executable,'-B','-c',"""
+          import runpy
+          from pathlib import Path
+          from rdkit import RDConfig
+          RDConfig.RDCodeDir = str(Path('source/rdkit').resolve())
+          from rdkit.Chem import PandasTools
+          assert Path(PandasTools.__file__).read_bytes()==Path('%s').read_bytes()
+          runpy.run_path('source/rdkit/Chem/UnitTestPandasTools.py',run_name='__main__')
+          """ % f],check=True)
+          PY
+      - name: Compare and read back single and grouped SDF files
+        run: |
+          python -u - <<'PY'
+          import ast, io, os, statistics, sys, time
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          import rdkit
+          from rdkit.Chem import PandasTools as PT
+          from rdkit.Chem import Descriptors
+          from rdkit import RDConfig, Chem
+          src=Path("source/rdkit/Chem")
+          assert Path(PT.__file__).read_bytes()==(src/"PandasTools.py").read_bytes()
+          print("ENV",sys.version,rdkit.__version__,pd.__version__,np.__version__,flush=True)
+          def original():
+              text=Path("old.py").read_text()
+              node=next(n for n in ast.parse(text).body if isinstance(n,ast.FunctionDef) and n.name=="WriteSDF")
+              scope=vars(PT).copy()
+              exec(compile(ast.Module(body=[node],type_ignores=[]),"old.py","exec"),scope)
+              return scope["WriteSDF"]
+          before=original()
+          after=PT.WriteSDF
+          import math
+          print('CPU',next(l for l in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in l))
+          assert hasattr(pd.DataFrame.dtypes,'fget')
+          cases=[
+              ('nci','Data/NCI/first_200.props.sdf',200,'NUM_RINGS','AMW'),
+              ('sol','Docs/Book/data/solubility.test.sdf',257,'SOL_classification','SOL')]
+          for label,fixture,nrows,group,check in cases:
+              path=str(Path('source')/fixture)
+              def load():
+                  return PT.LoadSDF(path,autoConvertStrings=True)
+              table=load()
+              assert len(table)==nrows and table.index.is_unique and not table[group].isna().any()
+              tags=list(table.select_dtypes(include=['integer','floating']).columns)
+              assert check in tags
+              print('INPUT',label,table.shape,'groups',table[group].nunique(),'numeric',len(tags),tags)
+              def write(fn,folder,grouped,read,auto):
+                  frame=load() if read else table
+                  groups=frame.groupby(group,sort=True) if grouped else [(None,frame)]
+                  for i,(_,part) in enumerate(groups):
+                      fn(part,str(folder/('%03d.sdf'%i)),idName='RowID',
+                         properties=None if auto else tags,allNumeric=auto)
+              def getbytes(folder):
+                  return {p.name:p.read_bytes()for p in folder.glob('*.sdf')}
+              for grouped in (False,True):
+                  ref=Path('ref-%s-%s'%(label,grouped))
+                  ref.mkdir()
+                  write(before,ref,grouped,False,False)
+                  expected=getbytes(ref)
+                  assert len(expected)==(table[group].nunique() if grouped else 1)
+                  indices=[]
+                  by_group=table.groupby(group,sort=True) if grouped else [(None,table)]
+                  for key,(_,frame) in zip(sorted(expected),by_group,strict=True):
+                      mols=list(Chem.SDMolSupplier(str(ref/key)))
+                      assert len(mols)==len(frame)
+                      for mol,idx in zip(mols,frame.index,strict=True):
+                          assert mol is not None and mol.GetProp('_Name')==str(idx)
+                          assert list(mol.GetPropNames())==tags,(label,list(mol.GetPropNames()),tags)
+                          assert math.isclose(float(mol.GetProp(check)),float(table.at[idx,check]),rel_tol=1e-14,abs_tol=1e-14)
+                          indices.append(idx)
+                  assert sorted(indices)==sorted(table.index)
+                  print('MATCH',label,grouped,'titles, tag order,',check,'and rows',len(indices))
+                  out=Path('run-%s-%s'%(label,grouped))
+                  out.mkdir()
+                  def accesses(fn):
+                      count=0
+                      code=pd.DataFrame.dtypes.fget.__code__
+                      def trace(frame,event,arg):
+                          nonlocal count
+                          if event=='call' and frame.f_code is code and frame.f_back.f_code is fn.__code__:
+                              count+=1
+                      sys.setprofile(trace)
+                      write(fn,out,grouped,False,True)
+                      sys.setprofile(None)
+                      assert getbytes(out)==expected
+                      return count
+                  a,b=map(accesses,(before,after))
+                  assert b==len(expected) and a>b
+                  print('CALLS',label,grouped,a,b)
+                  for mode in ['write','load-write','explicit']:
+                      sample=[[],[]]
+                      for iteration in range(-2,12):
+                          for side in ((0,1) if iteration%2==0 else (1,0)):
+                              fn=(before,after)[side]
+                              start=time.perf_counter_ns()
+                              write(fn,out,grouped,mode=='load-write',mode!='explicit')
+                              elapsed=(time.perf_counter_ns()-start)/1e6
+                              assert getbytes(out)==expected,(label,grouped,mode,side,iteration)
+                              if iteration>=0:sample[side].append(elapsed)
+                      a,b=map(statistics.median,sample)
+                      print('SAMPLES',label,grouped,mode,[[round(x,3)for x in values]for values in sample])
+                      print('RESULT',label,grouped,mode,'ms',round(a,4),round(b,4),'saved %',round(100*(1-b/a),2),'wins',sum(x>y for x,y in zip(*sample)),'/12')
+                  print('MATCH',label,grouped,'all outputs match the explicit reference, including warmups')
+          PY
