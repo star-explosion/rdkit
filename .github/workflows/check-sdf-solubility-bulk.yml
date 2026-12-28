@@ -1,0 +1,130 @@
+name: Check bulk solubility export and SDF V2000 and V3000 tags
+on:
+  push:
+    branches: ['verify/sdf-solubility-bulk-30251e0']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      PYTHONDONTWRITEBYTECODE: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 30251e0fe27e277ca7bde2997af684b65c932603
+          path: source
+          fetch-depth: 2
+          sparse-checkout: |
+            rdkit/Chem
+            Docs/Book/data
+            Data/NCI
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Verify the reviewed change and install Python modules
+        run: |
+          set -euo pipefail
+          test "$(git -C source rev-parse HEAD)" = 30251e0fe27e277ca7bde2997af684b65c932603
+          test "$(git -C source rev-parse HEAD^)" = 5d02c270e43ee4ed26cb16a37e06096587a721b4
+          git -C source diff --check HEAD^ HEAD
+          test "$(git -C source diff --name-only HEAD^ HEAD)" = rdkit/Chem/PandasTools.py
+          git -C source show HEAD^:rdkit/Chem/PandasTools.py > old.py
+          python -m pip install rdkit==2026.9.3 pandas==3.1.2 numpy==2.6.0 ipython openpyxl xlsxwriter
+          python -m pip check
+      - name: Verify upstream tests on both modules
+        run: |
+          python -u - <<'PY'
+          from pathlib import Path
+          import shutil,sys,subprocess
+          from rdkit import Chem
+          src=Path('source/rdkit/Chem')
+          shutil.copyfile(src/'PandasPatcher.py', Path(Chem.__file__).parent/'PandasPatcher.py')
+          for f in (Path('old.py'),src/'PandasTools.py'):
+              print('CONTROL testing',f)
+              shutil.copyfile(f,Path(Chem.__file__).parent/'PandasTools.py')
+              subprocess.run([sys.executable,'-B','-c',"""
+          import runpy
+          from pathlib import Path
+          from rdkit import RDConfig
+          RDConfig.RDCodeDir = str(Path('source/rdkit').resolve())
+          from rdkit.Chem import PandasTools
+          assert Path(PandasTools.__file__).read_bytes()==Path('%s').read_bytes()
+          runpy.run_path('source/rdkit/Chem/UnitTestPandasTools.py',run_name='__main__')
+          """ % f],check=True)
+          PY
+      - name: Compare complete load to close with the full upstream training file
+        run: |
+          python -u - <<'PY'
+          import ast, gc, sys, statistics, time
+          from pathlib import Path
+          import numpy as np, pandas as pd, rdkit
+          from rdkit import Chem
+          from rdkit.Chem import PandasTools as pt
+          print('ENV',sys.version,rdkit.__version__,pd.__version__,np.__version__)
+          print('CPU',next(l for l in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in l))
+          assert Path(pt.__file__).read_bytes()==Path('source/rdkit/Chem/PandasTools.py').read_bytes()
+          node=next(n for n in ast.parse(Path('old.py').read_text()).body if isinstance(n,ast.FunctionDef) and n.name=='WriteSDF')
+          scope=vars(pt).copy()
+          exec(compile(ast.Module(body=[node],type_ignores=[]),'old.py','exec'),scope)
+          fns=[scope['WriteSDF'],pt.WriteSDF]
+          path='source/Docs/Book/data/solubility.train.sdf'
+          def load():
+              return pt.LoadSDF(path,autoConvertStrings=True)
+          table=load()
+          tags=list(table.select_dtypes(include=['integer','floating']).columns)
+          cat='SOL_classification'
+          assert len(table)==Path(path).read_bytes().count(b'$$$$')>1000
+          assert 'SOL' in tags and table.index.is_unique and not table[cat].isna().any()
+          print('INPUT',table.shape,tags,table[cat].value_counts().to_dict())
+          def export(fn,out,grouped,v3,explicit=False):
+              frame=load()
+              groups=frame.groupby(cat,sort=True) if grouped else [(None,frame)]
+              for i,(_,part) in enumerate(groups):
+                  fn(part,str(out/f'{i}.sdf'),idName='RowID',properties=tags if explicit else None,
+                     allNumeric=not explicit,forceV3000=v3)
+          def contents(folder):
+              return {x.name:x.read_bytes() for x in folder.glob('*.sdf')}
+          def validate(folder,grouped,v3):
+              groups=table.groupby(cat,sort=True) if grouped else [(None,table)]
+              seen=[]
+              for i,(_,frame) in enumerate(groups):
+                  f=folder/f'{i}.sdf'
+                  assert f.read_bytes().count(b'V3000' if v3 else b'V2000')==len(frame)
+                  for m,idx in zip(Chem.SDMolSupplier(str(f)),frame.index,strict=True):
+                      assert m and m.GetProp('_Name')==str(idx)
+                      assert list(m.GetPropNames())==tags
+                      assert m.GetNumAtoms()==frame.at[idx,'ROMol'].GetNumAtoms()
+                      for key in tags:
+                          value=frame.at[idx,key]
+                          if pd.isna(value):assert m.GetProp(key).lower() in ('nan','<na>')
+                          else:assert float(m.GetProp(key))==float(value),(key,idx,value,m.GetProp(key))
+                      seen.append(idx)
+              assert sorted(seen)==sorted(table.index)
+              print('CHECK titles, tag order, atom counts, rows, numeric values',grouped,v3,len(seen),len(tags)*len(seen))
+          for grouped in (False,True):
+              for v3 in (False,True):
+                  ref=Path(f'ref-{grouped}-{v3}')
+                  ref.mkdir()
+                  export(fns[0],ref,grouped,v3,True)
+                  validate(ref,grouped,v3)
+                  target=contents(ref)
+                  out=Path(f'out-{grouped}-{v3}')
+                  out.mkdir()
+                  samples=[[],[]]
+                  for r in range(14):
+                      for i in (r%2,1-r%2):
+                          for file in out.glob('*.sdf'):file.unlink()
+                          gc.collect()
+                          start=time.perf_counter_ns()
+                          export(fns[i],out,grouped,v3)
+                          dt=(time.perf_counter_ns()-start)/1e6
+                          assert contents(out)==target,(r,i,grouped,v3)
+                          if r>=2:samples[i].append(dt)
+                  a,b=map(statistics.median,samples)
+                  print('RESULT grouped',grouped,'V3000',v3,'ms',round(a,3),round(b,3),'saved %',round(100*(1-b/a),2),'wins',sum(x>y for x,y in zip(*samples)),'of 12')
+                  print('SAMPLES',[[round(t,3)for t in row]for row in samples])
+          PY
