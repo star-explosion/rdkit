@@ -1,0 +1,133 @@
+name: Compare single and grouped SDF exports on NCI records
+on:
+  push:
+    branches: ['verify/sdf-grouped-30251e0']
+permissions:
+  contents: read
+jobs:
+  write:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas: ['pandas==2.3.3','pandas==3.1.2']
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      PYTHONDONTWRITEBYTECODE: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 30251e0fe27e277ca7bde2997af684b65c932603
+          path: source
+          fetch-depth: 2
+          sparse-checkout: |
+            rdkit/Chem
+            Data/NCI
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Check exact parent and Python source
+        run: |
+          git -C source log -2 --format=%H
+          test "$(git -C source rev-parse HEAD)" = 30251e0fe27e277ca7bde2997af684b65c932603
+          test "$(git -C source rev-parse HEAD^)" = 5d02c270e43ee4ed26cb16a37e06096587a721b4
+          git -C source diff --check HEAD^ HEAD
+          git -C source diff HEAD^ HEAD
+          git -C source show HEAD^:rdkit/Chem/PandasTools.py > old.py
+          python -m pip install rdkit==2026.9.3 '${{ matrix.pandas }}' ipython openpyxl xlsxwriter
+          python - <<'PY'
+          from pathlib import Path
+          import shutil
+          from rdkit import Chem
+          for name in ['PandasTools.py','PandasPatcher.py']:
+              shutil.copyfile(Path('source/rdkit/Chem',name),Path(Chem.__file__).parent/name)
+          PY
+      - name: Run the upstream PandasTools tests before and after
+        run: |
+          python -u - <<'PY'
+          from pathlib import Path
+          import shutil,sys,subprocess
+          from rdkit import Chem
+          src=Path('source/rdkit/Chem')
+          for f in (Path('old.py'),src/'PandasTools.py'):
+              print('CONTROL testing',f)
+              shutil.copyfile(f,Path(Chem.__file__).parent/'PandasTools.py')
+              subprocess.run([sys.executable,'-B','-c',"""
+          import runpy
+          from pathlib import Path
+          from rdkit import RDConfig
+          RDConfig.RDCodeDir = str(Path('source/rdkit').resolve())
+          from rdkit.Chem import PandasTools
+          assert Path(PandasTools.__file__).read_bytes()==Path('%s').read_bytes()
+          runpy.run_path('source/rdkit/Chem/UnitTestPandasTools.py',run_name='__main__')
+          """ % f],check=True)
+          PY
+      - name: Compare and read back single and grouped SDF files
+        run: |
+          python -u - <<'PY'
+          import ast, io, os, statistics, sys, time
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          import rdkit
+          from rdkit.Chem import PandasTools as PT
+          from rdkit.Chem import Descriptors
+          from rdkit import RDConfig, Chem
+          src=Path("source/rdkit/Chem")
+          assert Path(PT.__file__).read_bytes()==(src/"PandasTools.py").read_bytes()
+          print("ENV",sys.version,rdkit.__version__,pd.__version__,np.__version__,flush=True)
+          def original():
+              text=Path("old.py").read_text()
+              node=next(n for n in ast.parse(text).body if isinstance(n,ast.FunctionDef) and n.name=="WriteSDF")
+              scope=vars(PT).copy()
+              exec(compile(ast.Module(body=[node],type_ignores=[]),"old.py","exec"),scope)
+              return scope["WriteSDF"]
+          before=original()
+          after=PT.WriteSDF
+          df=PT.LoadSDF('source/Data/NCI/first_200.props.sdf')
+          assert len(df)==200 and df.index.is_unique
+          df['HeavyAtoms']=df.ROMol.map(lambda m:m.GetNumHeavyAtoms())
+          df['MolWt']=df.ROMol.map(Descriptors.MolWt)
+          tags=list(df.select_dtypes(include=['integer','floating']).columns)
+          assert {'HeavyAtoms','MolWt'}<=set(tags)
+          print('TABLE',df.shape,tags)
+          def parts(grouped):
+              return df.groupby('HeavyAtoms',sort=True) if grouped else [(0,df)]
+          def export(fn,grouped,auto):
+              opts=dict(allNumeric=True) if auto else dict(properties=tags)
+              for key,group in parts(grouped):
+                  fn(group,'part-%s.sdf'%key,idName='RowID',**opts)
+          def outputs():
+              return {p.name:p.read_bytes() for p in Path('.').glob('part-*.sdf')}
+          for grouped in (False,True):
+              export(before,grouped,False)
+              expected=outputs()
+              seen=[]
+              assert len(expected)==(df.HeavyAtoms.nunique() if grouped else 1)
+              for key,group in parts(grouped):
+                  records=list(Chem.SDMolSupplier('part-%s.sdf'%key))
+                  assert len(records)==len(group)
+                  for m,i in zip(records,group.index):
+                      assert m is not None and m.GetProp('_Name')==str(i)
+                      assert list(m.GetPropNames())==tags
+                      assert int(m.GetProp('HeavyAtoms'))==df.at[i,'HeavyAtoms']==m.GetNumHeavyAtoms()
+                      assert float(m.GetProp('MolWt'))==df.at[i,'MolWt']
+                      seen.append(i)
+              assert sorted(seen)==sorted(df.index)
+              print('READBACK',grouped,len(expected),len(seen),sum(map(len,expected.values())))
+              for auto in (True,False):
+                  times=[[],[]]
+                  for iteration in range(-2,12):
+                      for i in ([0,1] if iteration%2==0 else [1,0]):
+                          start=time.perf_counter_ns()
+                          export((before,after)[i],grouped,auto)
+                          elapsed=(time.perf_counter_ns()-start)/1e6
+                          assert outputs()==expected
+                          if iteration>=0: times[i].append(elapsed)
+                  old,new=map(statistics.median,times)
+                  print('RESULT', 'grouped' if grouped else 'single','auto' if auto else 'explicit',
+                        'ms',round(old,3),round(new,3),'ratio',round(old/new,3),
+                        'wins',sum(b<a for a,b in zip(*times)),'of 12; byte checks passed')
+          PY
