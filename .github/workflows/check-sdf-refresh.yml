@@ -1,0 +1,143 @@
+name: Check numeric SDF tags after changing a DataFrame between exports
+on:
+  push:
+    branches: ['verify/sdf-refresh-dtypes-30251e0']
+permissions:
+  contents: read
+jobs:
+  write:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas: ['pandas==2.3.3','pandas==3.1.2']
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      PYTHONDONTWRITEBYTECODE: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 30251e0fe27e277ca7bde2997af684b65c932603
+          path: source
+          fetch-depth: 2
+          sparse-checkout: |
+            rdkit/Chem
+            Data/NCI
+            Docs/Book/data
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Check exact parent and Python source
+        run: |
+          git -C source log -2 --format=%H
+          test "$(git -C source rev-parse HEAD)" = 30251e0fe27e277ca7bde2997af684b65c932603
+          test "$(git -C source rev-parse HEAD^)" = 5d02c270e43ee4ed26cb16a37e06096587a721b4
+          git -C source diff --check HEAD^ HEAD
+          git -C source diff HEAD^ HEAD
+          git -C source show HEAD^:rdkit/Chem/PandasTools.py > old.py
+          python -m pip install rdkit==2026.9.3 '${{ matrix.pandas }}' ipython openpyxl xlsxwriter yapf==0.43.0
+          python - <<'PY'
+          from pathlib import Path
+          import shutil
+          from rdkit import Chem
+          for name in ['PandasTools.py','PandasPatcher.py']:
+              shutil.copyfile(Path('source/rdkit/Chem',name),Path(Chem.__file__).parent/name)
+          PY
+      - name: Run the upstream PandasTools tests before and after
+        run: |
+          python -u - <<'PY'
+          from pathlib import Path
+          import shutil,sys,subprocess
+          from rdkit import Chem
+          src=Path('source/rdkit/Chem')
+          for f in (Path('old.py'),src/'PandasTools.py'):
+              print('CONTROL testing',f)
+              shutil.copyfile(f,Path(Chem.__file__).parent/'PandasTools.py')
+              subprocess.run([sys.executable,'-B','-c',"""
+          import runpy
+          from pathlib import Path
+          from rdkit import RDConfig
+          RDConfig.RDCodeDir = str(Path('source/rdkit').resolve())
+          from rdkit.Chem import PandasTools
+          assert Path(PandasTools.__file__).read_bytes()==Path('%s').read_bytes()
+          runpy.run_path('source/rdkit/Chem/UnitTestPandasTools.py',run_name='__main__')
+          """ % f],check=True)
+          PY
+      - name: Check changed lines against setup.cfg and verify each export observes the current column types
+        run: |
+          python -u - <<'PY'
+          import ast,io,sys,subprocess,difflib
+          from pathlib import Path
+          import rdkit,pandas as pd
+          from rdkit import Chem
+          from rdkit.Chem import PandasTools as pt
+          from yapf.yapflib.yapf_api import FormatCode
+          src=Path('source/rdkit/Chem/PandasTools.py')
+          assert src.read_bytes()==Path(pt.__file__).read_bytes()
+          assert Path('source/setup.cfg').is_file()
+          print('ENV',sys.version,rdkit.__version__,pd.__version__)
+          def function(path):
+              text=path.read_text()
+              node=next(n for n in ast.parse(text).body if isinstance(n,ast.FunctionDef)and n.name=='WriteSDF')
+              scope=vars(pt).copy()
+              exec(compile(ast.Module(body=[node],type_ignores=[]),str(path),'exec'),scope)
+              return scope['WriteSDF'],node
+          before,_=function(Path('old.py'))
+          _,node=function(src)
+          selection=next(i for i in node.body if isinstance(i,ast.If) and getattr(i.test,'id','')=='allNumeric')
+          text=src.read_text()
+          formatted,changed=FormatCode(text,style_config='source/setup.cfg',lines=[(selection.lineno,selection.end_lineno)])
+          if changed:print('YAPF_DIFF','\n'.join(difflib.unified_diff(text.splitlines(),formatted.splitlines(),n=1))[:1000])
+          print('YAPF',not changed)
+          df=pd.DataFrame({'ROMol':[Chem.MolFromSmiles(s)for s in ['CC','CO']], 'sample':['a','b'], 'score':['7','8']})
+          original=id(df)
+          getter=pd.DataFrame.dtypes.fget.__code__
+          def export(writer,automatic,keys):
+              out=io.StringIO()
+              hits=[]
+              def count(frame,event,arg):
+                  if event=='call' and frame.f_code is getter and frame.f_locals.get('self')is df:
+                      ancestor=frame.f_back
+                      while ancestor and ancestor.f_code is not writer.__code__:ancestor=ancestor.f_back
+                      if ancestor and frame.f_back.f_code.co_name in ('WriteSDF','<listcomp>'):hits.append(1)
+              sys.setprofile(count)
+              writer(df,out,idName='sample',allNumeric=automatic,properties=keys)
+              sys.setprofile(None)
+              return out.getvalue(),len(hits)
+          total=0
+          def check(label,tags):
+              global total
+              assert id(df)==original
+              a,old=export(before,True,None)
+              b,new=export(pt.WriteSDF,True,None)
+              c,explicit=export(before,False,tags)
+              d,plain=export(pt.WriteSDF,False,tags)
+              assert a==b==c==d,label
+              assert old>1 and new==1 and explicit==plain==0,(old,new,explicit,plain)
+              mols=list(Chem.ForwardSDMolSupplier(io.BytesIO(b.encode())))
+              assert len(mols)==2
+              for i,mol in enumerate(mols):
+                  assert mol.GetProp('_Name')==('a','b')[i]
+                  assert list(mol.GetPropNames())==tags,(label,list(mol.GetPropNames()),tags)
+              print('MATCH',label,old,new,plain,tags)
+              total+=1
+          check('strings',[])
+          df['score']=pd.Series([7,8],dtype='Int64')
+          check('integer',['score'])
+          df.insert(1,'mass',pd.Series([30.07,32.04],dtype='Float64'))
+          check('insert',['mass','score'])
+          df['score']=df['score'].astype('string')
+          check('to_text',['mass'])
+          df['mass']=df['mass'].astype('category')
+          check('to_category',[])
+          df['score']=pd.Series([11,pd.NA],dtype='UInt64')
+          check('unsigned',['score'])
+          df.rename(columns={'score':'value'},inplace=True)
+          check('rename',['value'])
+          df.drop(columns=['mass','value'],inplace=True)
+          check('drop',[])
+          print('RESULT',total,'same-frame changes, matching output bytes, labels and titles, one dtype lookup each, none for explicit properties')
+          assert total==8 and not changed
+          PY
