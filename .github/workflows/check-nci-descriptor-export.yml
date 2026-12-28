@@ -1,0 +1,190 @@
+name: Check end-to-end molecular descriptor export and SDF label handling
+on:
+  push:
+    branches: ['verify/sdf-full-descriptors-30251e0']
+permissions:
+  contents: read
+jobs:
+  write:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas: ['pandas==2.3.3','pandas==3.1.2']
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      PYTHONDONTWRITEBYTECODE: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 30251e0fe27e277ca7bde2997af684b65c932603
+          path: source
+          fetch-depth: 2
+          sparse-checkout: |
+            rdkit/Chem
+            Data/NCI
+            Docs/Book/data
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Check exact parent and Python source
+        run: |
+          git -C source log -2 --format=%H
+          test "$(git -C source rev-parse HEAD)" = 30251e0fe27e277ca7bde2997af684b65c932603
+          test "$(git -C source rev-parse HEAD^)" = 5d02c270e43ee4ed26cb16a37e06096587a721b4
+          git -C source diff --check HEAD^ HEAD
+          git -C source diff HEAD^ HEAD
+          git -C source show HEAD^:rdkit/Chem/PandasTools.py > old.py
+          python -m pip install rdkit==2026.9.3 '${{ matrix.pandas }}' ipython openpyxl xlsxwriter
+          python - <<'PY'
+          from pathlib import Path
+          import shutil
+          from rdkit import Chem
+          for name in ['PandasTools.py','PandasPatcher.py']:
+              shutil.copyfile(Path('source/rdkit/Chem',name),Path(Chem.__file__).parent/name)
+          PY
+      - name: Run the upstream PandasTools tests before and after
+        run: |
+          python -u - <<'PY'
+          from pathlib import Path
+          import shutil,sys,subprocess
+          from rdkit import Chem
+          src=Path('source/rdkit/Chem')
+          for f in (Path('old.py'),src/'PandasTools.py'):
+              print('CONTROL testing',f)
+              shutil.copyfile(f,Path(Chem.__file__).parent/'PandasTools.py')
+              subprocess.run([sys.executable,'-B','-c',"""
+          import runpy
+          from pathlib import Path
+          from rdkit import RDConfig
+          RDConfig.RDCodeDir = str(Path('source/rdkit').resolve())
+          from rdkit.Chem import PandasTools
+          assert Path(PandasTools.__file__).read_bytes()==Path('%s').read_bytes()
+          runpy.run_path('source/rdkit/Chem/UnitTestPandasTools.py',run_name='__main__')
+          """ % f],check=True)
+          PY
+      - name: Compare full NCI descriptor computation and single or grouped SDF files
+        run: |
+          python -u - <<'PY'
+          import ast, io, os, statistics, sys, time
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          import rdkit
+          from rdkit.Chem import PandasTools as PT
+          from rdkit.Chem import Descriptors
+          from rdkit import RDConfig, Chem
+          src=Path("source/rdkit/Chem")
+          assert Path(PT.__file__).read_bytes()==(src/"PandasTools.py").read_bytes()
+          print("ENV",sys.version,rdkit.__version__,pd.__version__,np.__version__,flush=True)
+          def original():
+              text=Path("old.py").read_text()
+              node=next(n for n in ast.parse(text).body if isinstance(n,ast.FunctionDef) and n.name=="WriteSDF")
+              scope=vars(PT).copy()
+              exec(compile(ast.Module(body=[node],type_ignores=[]),"old.py","exec"),scope)
+              return scope["WriteSDF"]
+          before=original()
+          after=PT.WriteSDF
+          print('CPU',next(l for l in Path('/proc/cpuinfo').read_text().splitlines() if 'model name'in l))
+          import gc, math
+          path='source/Data/NCI/first_200.props.sdf'
+          def calculate():
+              mols=PT.LoadSDF(path)['ROMol']
+              props=pd.DataFrame([Descriptors.CalcMolDescriptors(mol) for mol in mols],index=mols.index)
+              return pd.concat([mols,props],axis=1)
+          table=calculate()
+          tags=list(table.select_dtypes(include=['integer','floating']).columns)
+          assert len(table)==200 and len(tags)>180 and 'RingCount' in tags
+          assert table.index.is_unique and table.columns.is_unique
+          print('INPUT',table.shape,len(tags),'numeric tags',table['RingCount'].value_counts().to_dict())
+          def pieces(frame,grouped):
+              return frame.groupby('RingCount',sort=True) if grouped else [(None,frame)]
+          def export(frame,fn,folder,grouped,manual=False):
+              for i,(_,part) in enumerate(pieces(frame,grouped)):
+                  fn(part,str(folder/f'{i:03d}.sdf'),idName='RowID',
+                     allNumeric=not manual,properties=tags if manual else None)
+          def files(folder):
+              return {p.name:p.read_bytes() for p in folder.glob('*.sdf')}
+          for grouped in [False,True]:
+              ref=Path('explicit-'+str(grouped))
+              ref.mkdir()
+              export(table,before,ref,grouped,manual=True)
+              expected=files(ref)
+              assert len(expected)==(table['RingCount'].nunique() if grouped else 1)
+              visits=set()
+              count=0
+              for filename,(_,part) in zip(sorted(expected),pieces(table,grouped),strict=True):
+                  for mol,index in zip(Chem.SDMolSupplier(str(ref/filename)),part.index,strict=True):
+                      assert mol is not None and mol.GetProp('_Name')==str(index)
+                      assert index not in visits
+                      visits.add(index)
+                      assert list(mol.GetPropNames())==tags,(filename,index,set(tags)^set(mol.GetPropNames()))
+                      for tag in tags:
+                          a=float(table.at[index,tag])
+                          b=float(mol.GetProp(tag))
+                          assert (math.isnan(a) and math.isnan(b)) or math.isclose(a,b,rel_tol=1e-13,abs_tol=1e-14),(index,tag,a,b)
+                          count+=1
+              assert visits==set(table.index) and count==len(table)*len(tags)
+              print('MATCH',grouped,len(expected),'files',len(visits),'molecules',count,'numeric values including NaNs, tag order and row titles')
+              out=Path('out-'+str(grouped))
+              out.mkdir()
+              for mode in ('write','load-calculate-write'):
+                  runs=10 if mode=='write' else 8
+                  timing=[[],[]]
+                  exports=[[],[]]
+                  for trial in range(-2,runs):
+                      for side in ((0,1) if trial%2==0 else (1,0)):
+                          fn=(before,after)[side]
+                          gc.collect()
+                          t0=time.perf_counter_ns()
+                          frame=table if mode=='write' else calculate()
+                          t1=time.perf_counter_ns()
+                          export(frame,fn,out,grouped)
+                          t2=time.perf_counter_ns()
+                          assert files(out)==expected,(mode,side,trial)
+                          if trial>=0:
+                              timing[side].append((t2-t0)/1e6)
+                              exports[side].append((t2-t1)/1e6)
+                  a,b=map(statistics.median,timing)
+                  print('RESULT',grouped,mode,runs,'pairs median ms',round(a,3),round(b,3),'saved %',round(100*(1-b/a),2),'wins',sum(x>y for x,y in zip(*timing)),'export phase medians',*[round(statistics.median(t),3)for t in exports])
+                  print('SAMPLES',grouped,mode,[[round(x,3) for x in t]for t in timing])
+          PY
+      - name: Check repeated and non-string labels, property iteration and titles
+        if: always() && !cancelled()
+        run: |
+          python -u - <<'PY'
+          import io,sys,ast
+          from pathlib import Path
+          import numpy as np,pandas as pd
+          from rdkit.Chem import PandasTools as PT
+          src=Path('source/rdkit/Chem/PandasTools.py')
+          assert src.read_bytes()==Path(PT.__file__).read_bytes()
+          scope=vars(PT).copy()
+          fn,=[v for v in ast.parse(Path('old.py').read_text()).body if isinstance(v,ast.FunctionDef) and v.name=='WriteSDF']
+          exec(compile(ast.Module(body=[fn],type_ignores=[]),'old.py','exec'),scope)
+          funcs=[scope['WriteSDF'],PT.WriteSDF]
+          mols=PT.LoadSDF('source/Data/NCI/first_200.props.sdf').iloc[:4]['ROMol']
+          def run(fn,df,auto,props,title):
+              stream=io.StringIO()
+              try:
+                  fn(df,stream,molColName='mol',idName=title,allNumeric=auto,properties=iter(props))
+              except Exception as e:
+                  return ('error',type(e).__name__,str(e))
+              return ('output',stream.getvalue())
+          hits=errors=0
+          for labels in [('num','score'),('score','score'),(1,2),('num',None),('score','ID'),('score','x:y')]:
+              for dtype in ['Int64','Float32','int32','string','category','boolean']:
+                  df=pd.DataFrame({'mol':mols,'ID':['x','y','z','w'],'a':pd.array([0,1,1,0],dtype=dtype),'b':[1.25,.5,2.5,0.]})
+                  df.columns=['mol','ID',*labels]
+                  for auto in (True,False):
+                      for title in ('ID','RowID',None):
+                          for props in [[],['ID'],['score'],['ID','score']]:
+                              x,y=[run(f,df,auto,props,title)for f in funcs]
+                              assert x==y,(labels,dtype,auto,title,props,str(x)[:250],str(y)[:250])
+                              hits+=1
+                              errors+=x[0]=='error'
+          print('MATCH',hits-errors,'identical outputs and',errors,'identical exception types/messages on edge cases')
+          assert hits==864 and 0<errors<hits
+          PY
