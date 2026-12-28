@@ -1,0 +1,157 @@
+name: Check SDF export overhead and peak allocations across table widths
+on:
+  push:
+    branches: ['verify/sdf-width-cost-30251e0']
+permissions:
+  contents: read
+jobs:
+  write:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas: ['pandas==2.3.3','pandas==3.1.2']
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      PYTHONDONTWRITEBYTECODE: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 30251e0fe27e277ca7bde2997af684b65c932603
+          path: source
+          fetch-depth: 2
+          sparse-checkout: |
+            rdkit/Chem
+            Data/NCI
+            Docs/Book/data
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Check exact parent and Python source
+        run: |
+          git -C source log -2 --format=%H
+          test "$(git -C source rev-parse HEAD)" = 30251e0fe27e277ca7bde2997af684b65c932603
+          test "$(git -C source rev-parse HEAD^)" = 5d02c270e43ee4ed26cb16a37e06096587a721b4
+          git -C source diff --check HEAD^ HEAD
+          git -C source diff HEAD^ HEAD
+          git -C source show HEAD^:rdkit/Chem/PandasTools.py > old.py
+          python -m pip install rdkit==2026.9.3 '${{ matrix.pandas }}' ipython openpyxl xlsxwriter
+          python - <<'PY'
+          from pathlib import Path
+          import shutil
+          from rdkit import Chem
+          for name in ['PandasTools.py','PandasPatcher.py']:
+              shutil.copyfile(Path('source/rdkit/Chem',name),Path(Chem.__file__).parent/name)
+          PY
+      - name: Run the upstream PandasTools tests before and after
+        run: |
+          python -u - <<'PY'
+          from pathlib import Path
+          import shutil,sys,subprocess
+          from rdkit import Chem
+          src=Path('source/rdkit/Chem')
+          for f in (Path('old.py'),src/'PandasTools.py'):
+              print('CONTROL testing',f)
+              shutil.copyfile(f,Path(Chem.__file__).parent/'PandasTools.py')
+              subprocess.run([sys.executable,'-B','-c',"""
+          import runpy
+          from pathlib import Path
+          from rdkit import RDConfig
+          RDConfig.RDCodeDir = str(Path('source/rdkit').resolve())
+          from rdkit.Chem import PandasTools
+          assert Path(PandasTools.__file__).read_bytes()==Path('%s').read_bytes()
+          runpy.run_path('source/rdkit/Chem/UnitTestPandasTools.py',run_name='__main__')
+          """ % f],check=True)
+          PY
+      - name: Compare narrow and wide files and measure allocations separately
+        run: |
+          python -u - <<'PY'
+          import ast, io, os, statistics, sys, time
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          import rdkit
+          from rdkit.Chem import PandasTools as PT
+          from rdkit.Chem import Descriptors
+          from rdkit import RDConfig, Chem
+          src=Path("source/rdkit/Chem")
+          assert Path(PT.__file__).read_bytes()==(src/"PandasTools.py").read_bytes()
+          print("ENV",sys.version,rdkit.__version__,pd.__version__,np.__version__,flush=True)
+          def original():
+              text=Path("old.py").read_text()
+              node=next(n for n in ast.parse(text).body if isinstance(n,ast.FunctionDef) and n.name=="WriteSDF")
+              scope=vars(PT).copy()
+              exec(compile(ast.Module(body=[node],type_ignores=[]),"old.py","exec"),scope)
+              return scope["WriteSDF"]
+          before=original()
+          after=PT.WriteSDF
+          import tracemalloc, gc, math
+          from unittest.mock import patch
+          print('CPU',next(l for l in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in l))
+          source=PT.LoadSDF('source/Data/NCI/first_200.props.sdf',autoConvertStrings=True)
+          assert source.shape==(200,21)
+          path=Path('frame.sdf')
+          def emit(fn,frame,automatic=True,props=None):
+              fn(frame,str(path),allNumeric=automatic,idName='RowID',properties=props)
+          def counted(fn,frame,automatic=True):
+              reads=[]
+              getter=pd.DataFrame.dtypes.fget
+              def wrapper(obj):
+                  if obj is frame and sys._getframe(1).f_code.co_filename==fn.__code__.co_filename:
+                      reads.append(None)
+                  return getter(obj)
+              with patch.object(pd.DataFrame,'dtypes',property(wrapper)):
+                  emit(fn,frame,automatic)
+              return len(reads)
+          def compare(label,frame):
+              tags=list(frame.select_dtypes(include=['integer','floating']).columns)
+              emit(before,frame,False,tags)
+              ref=path.read_bytes()
+              assert ref and ref.count(b'$$$$')==len(frame)
+              assert counted(after,frame,False)==0
+              expect=1+len(frame.columns)+sum(not pd.api.types.is_float_dtype(t)for t in frame.dtypes)
+              for fn,total in [(before,expect),(after,1)]:
+                  got=counted(fn,frame)
+                  assert got==total,(label,got,total)
+                  assert path.read_bytes()==ref
+              print('MATCH',label,frame.shape,'auto tags',len(tags),'calls',expect,1,'file bytes',len(ref))
+              times=[[],[]]
+              peak=[[],[]]
+              for i in range(14):
+                  for k in ((0,1) if i%2==0 else (1,0)):
+                      fn=(before,after)[k]
+                      start=time.perf_counter_ns()
+                      emit(fn,frame)
+                      elapsed=(time.perf_counter_ns()-start)/1e6
+                      if i>=2:times[k].append(elapsed)
+                      assert path.read_bytes()==ref
+              for i in range(4):
+                  for k in ((0,1) if i%2==0 else (1,0)):
+                      gc.collect()
+                      tracemalloc.start()
+                      emit((before,after)[k],frame)
+                      peak[k].append(tracemalloc.get_traced_memory()[1])
+                      tracemalloc.stop()
+                      assert path.read_bytes()==ref
+              a,b=map(statistics.median,times)
+              print('RESULT',label,frame.shape,'ms',round(a,4),round(b,4),'time saved pct',round(100*(1-b/a),2),'wins',sum(x>y for x,y in zip(*times)),'of 12','traced peak B',*map(statistics.median,peak))
+          for n in (1,200):
+              data=source.iloc[:n].copy()
+              compare('molecule-only',data[['ROMol']])
+              compare('one-tag',data[['ROMol','AMW']])
+              compare('native',data)
+              for cols in (64,256):
+                  extra=pd.DataFrame({'tag'+str(i):(np.arange(n,dtype='int64')+i if i%2 else np.arange(n)+i+0.125)for i in range(cols)},index=data.index)
+                  compare('synthetic',pd.concat([data[['ROMol']],extra],axis=1))
+          sample=source.iloc[:3][['ROMol','AMW']].copy()
+          sample.pop('AMW')
+          for dtype,selected in [('Float64',True),('string',False),('UInt32',True),('boolean',False)]:
+              sample['q']=pd.array(['1','0',None] if dtype=='string' else [1,0,None],dtype=dtype)
+              emit(before,sample,False,['q'] if selected else [])
+              expected=path.read_bytes()
+              assert counted(after,sample)==1 and path.read_bytes()==expected
+              assert (b'<q>' in expected)==selected
+          print('MATCH dtype selection refreshed across four writes of the same DataFrame')
+          PY
