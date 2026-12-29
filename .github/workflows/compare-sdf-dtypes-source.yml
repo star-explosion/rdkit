@@ -1,0 +1,249 @@
+name: Measure WriteSDF automatic and explicit columns on one native source build
+on:
+  push:
+    branches: ['verify/sdf-native-explicit-control-30251e0']
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONNOUSERSITE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 30251e0fe27e277ca7bde2997af684b65c932603
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check clean Python-only change and prepare Ubuntu dependencies
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 30251e0fe27e277ca7bde2997af684b65c932603
+          test "$(git rev-parse HEAD^)" = 5d02c270e43ee4ed26cb16a37e06096587a721b4
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = rdkit/Chem/PandasTools.py
+          list=/etc/apt/sources.list.d/ubuntu.sources
+          if ! test -s "$list"; then list=/etc/apt/sources.list; fi
+          apt_args=(-o "Dir::Etc::sourcelist=$list" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          sudo apt-get "${apt_args[@]}" update -qq
+          sudo apt-get "${apt_args[@]}" install -y --no-install-recommends \
+            ninja-build g++ python3-dev python3-venv libboost-python-dev libboost-numpy-dev \
+            libboost-iostreams-dev libboost-serialization-dev libboost-regex-dev libboost-dev \
+            libcairo2-dev libfreetype6-dev libeigen3-dev zlib1g-dev libbz2-dev libsqlite3-dev
+          /usr/bin/python3 -m venv "$HOME/rdkit-sdf-python"
+          source "$HOME/rdkit-sdf-python/bin/activate"
+          python -m pip install -q 'cmake>=3.28,<4' numpy==1.26.4 pandas==2.3.3 pillow ipython xlsxwriter openpyxl pytest
+          python -c 'import importlib.metadata as m; assert "rdkit" not in {p.name.lower() for p in m.distributions()}'
+          python -V
+          g++ --version
+          cmake --version
+      - name: Configure Boost.Python wrappers with Cairo
+        run: |
+          set -euo pipefail
+          source "$HOME/rdkit-sdf-python/bin/activate"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG" \
+            -DPython_EXECUTABLE="$HOME/rdkit-sdf-python/bin/python" \
+            -DRDK_BUILD_PYTHON_WRAPPERS=ON -DRDK_BUILD_BOOST_PYTHON_WRAPPERS=ON \
+            -DRDK_BUILD_NANOBIND_WRAPPERS=OFF -DRDK_INSTALL_INTREE=ON \
+            -DRDK_BUILD_CPP_TESTS=OFF -DRDK_INSTALL_STATIC_LIBS=OFF \
+            -DRDK_USE_UNITY_BUILDS=ON -DCMAKE_UNITY_BUILD_BATCH_SIZE=4 \
+            -DRDK_BUILD_CHEMDRAW_SUPPORT=OFF -DRDK_BUILD_COORDGEN_SUPPORT=OFF -DRDK_BUILD_MAEPARSER_SUPPORT=OFF \
+            -DRDK_BUILD_CAIRO_SUPPORT=ON -DRDK_INSTALL_COMIC_FONTS=OFF \
+            -DRDK_BUILD_QT_SUPPORT=OFF -DRDK_BUILD_AVALON_SUPPORT=OFF \
+            -DRDK_BUILD_INCHI_SUPPORT=OFF -DRDK_BUILD_SWIG_WRAPPERS=OFF
+      - name: Build native libraries and Python extensions once for both versions
+        run: |
+          set -euo pipefail
+          source "$HOME/rdkit-sdf-python/bin/activate"
+          cmake --build build --target install --parallel 3
+          git diff --exit-code HEAD -- rdkit/Chem/PandasTools.py rdkit/Chem/UnitTestPandasTools.py
+      - name: Verify module origins and run each revision's PandasTools suite
+        run: |
+          set -euo pipefail
+          source "$HOME/rdkit-sdf-python/bin/activate"
+          export RDBASE="$PWD"
+          export PYTHONPATH="$PWD"
+          export LD_LIBRARY_PATH="$PWD/lib:${LD_LIBRARY_PATH:-}"
+          trap 'git show HEAD:rdkit/Chem/PandasTools.py > rdkit/Chem/PandasTools.py' EXIT
+          for version in parent candidate; do
+            if [ "$version" = parent ]; then rev=HEAD^; else rev=HEAD; fi
+            git show "$rev:rdkit/Chem/PandasTools.py" > rdkit/Chem/PandasTools.py
+            git diff --exit-code "$rev" -- rdkit/Chem/PandasTools.py
+            python -u - "$version" <<'PY'
+          import sys, unittest
+          from pathlib import Path
+          import pandas, numpy
+          import rdkit
+          from rdkit import rdBase
+          from rdkit.Chem import rdmolfiles, PandasTools, UnitTestPandasTools
+          root = (Path.cwd() / 'rdkit').resolve()
+          for m in (rdkit, rdBase, rdmolfiles, PandasTools, UnitTestPandasTools):
+              print('ORIGIN', sys.argv[1], m.__file__)
+              assert Path(m.__file__).resolve().is_relative_to(root)
+          print('ENV', sys.argv[1], rdkit.__version__, pandas.__version__, numpy.__version__)
+          suite = unittest.defaultTestLoader.loadTestsFromModule(UnitTestPandasTools)
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          print('SUITE', sys.argv[1], result.testsRun, len(result.skipped), len(result.failures), len(result.errors))
+          assert result.wasSuccessful() and result.testsRun >= 33 and not result.skipped
+          PY
+          done
+      - name: Compare automatic selection with explicit tags on the bundled NCI sample
+        run: |
+          set -euo pipefail
+          source "$HOME/rdkit-sdf-python/bin/activate"
+          export RDBASE="$PWD" PYTHONPATH="$PWD"
+          export LD_LIBRARY_PATH="$PWD/lib:${LD_LIBRARY_PATH:-}"
+          trap 'git show HEAD:rdkit/Chem/PandasTools.py > rdkit/Chem/PandasTools.py' EXIT
+          for version in parent candidate; do
+            if [ "$version" = parent ]; then rev=HEAD^; else rev=HEAD; fi
+            git show "$rev:rdkit/Chem/PandasTools.py" > rdkit/Chem/PandasTools.py
+            git diff --exit-code "$rev" -- rdkit/Chem/PandasTools.py
+            python -u - "$version" <<'PY'
+          import sys
+          from io import StringIO
+          from pathlib import Path
+          from rdkit.Chem import PandasTools as pt
+          data = pt.LoadSDF('Data/NCI/first_200.props.sdf',autoConvertStrings=True)
+          tags = list(data.select_dtypes(include=['integer','floating']).columns)
+          assert len(data)==200 and len(tags)==12
+          for mode in (False, True):
+              groups=data.groupby('NUM_RINGS',sort=True)
+              total=0
+              for k,frame in groups:
+                  explicit,auto=StringIO(),StringIO()
+                  pt.WriteSDF(frame,auto,idName='RowID',allNumeric=True,forceV3000=mode)
+                  pt.WriteSDF(frame,explicit,idName='RowID',properties=tags,forceV3000=mode)
+                  raw=auto.getvalue().encode()
+                  assert raw==explicit.getvalue().encode() and raw.count(b'$$$$')==len(frame)
+                  dest=Path(f'output-{mode}-{k}.sdf')
+                  if sys.argv[1]=='parent':
+                      dest.write_bytes(raw)
+                  else:
+                      assert raw==dest.read_bytes()
+                  total+=len(frame)
+              assert total==200 and len(groups)==6
+              print('MATCH',sys.argv[1],'forceV3000',mode,'groups',len(groups),'records',total,'numeric columns',len(tags))
+          PY
+          done
+          git diff --exit-code HEAD -- rdkit/Chem/PandasTools.py
+      - name: Compare implicit and explicit property selection in balanced order
+        run: |
+          set -euo pipefail
+          source "$HOME/rdkit-sdf-python/bin/activate"
+          export RDBASE="$PWD" PYTHONPATH="$PWD"
+          export LD_LIBRARY_PATH="$PWD/lib:${LD_LIBRARY_PATH:-}"
+          python -u - <<'PY'
+          import ast, gc, itertools, math, random, statistics, subprocess, sys, time
+          from pathlib import Path
+          import numpy as np, pandas as pd, rdkit
+          from rdkit import Chem
+          from rdkit.Chem import PandasTools as pt, rdmolfiles
+          here=Path.cwd().resolve()
+          file='rdkit/Chem/PandasTools.py'
+          assert Path(pt.__file__).resolve()==here/file
+          assert Path(rdmolfiles.__file__).resolve().is_relative_to(here/'rdkit')
+          after=pt.WriteSDF
+          def version(rev):
+              code=subprocess.check_output(['git','show',rev+':'+file])
+              module=ast.parse(code)
+              node,=[n for n in module.body if isinstance(n,ast.FunctionDef) and n.name=='WriteSDF']
+              return module,node,code
+          oldmodule,oldfn,oldcode=version('HEAD^')
+          newmodule,newfn,newcode=version('HEAD')
+          assert Path(file).read_bytes()==newcode
+          assert oldcode[:oldcode.index(b'def WriteSDF(')]==newcode[:newcode.index(b'def WriteSDF(')]
+          for module,node in [(oldmodule,oldfn),(newmodule,newfn)]:module.body.remove(node)
+          assert ast.dump(oldmodule)==ast.dump(newmodule)
+          scope=vars(pt).copy()
+          exec(compile(ast.Module(body=[oldfn],type_ignores=[]),'parent/PandasTools.py','exec'),scope)
+          before=scope['WriteSDF']
+          assert before.__defaults__==after.__defaults__
+          print('BENCHENV',rdkit.__version__,sys.version.split()[0],pd.__version__,np.__version__,rdmolfiles.__file__)
+          print('CPU',next(s for s in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in s))
+          print('DESIGN A=parent-auto B=candidate-auto C=parent-explicit D=candidate-explicit. Two warmup blocks, all 24 permutations once, milliseconds.')
+          def count_direct(fn,part,auto,path,props):
+              # Count only the lookups made inside WriteSDF, never during timings.
+              count=0
+              code=pd.DataFrame.dtypes.fget.__code__
+              def trace(frame,event,arg):
+                  nonlocal count
+                  if event=='call' and frame.f_code is code and frame.f_back.f_code is fn.__code__:count+=1
+              sys.setprofile(trace)
+              fn(part,str(path),idName='RowID',allNumeric=auto,properties=None if auto else props)
+              sys.setprofile(None)
+              return count
+          def positive_gain(x,y):return [100*(1-v/u) for u,v in zip(x,y,strict=True)]
+          def summary(values):return [round(statistics.median(v),4)for v in values]
+          def report(label,grouped,read,times):
+              cols=[times[k]for k in 'ABCD']
+              a,b,c,d=cols
+              saved=[x-y for x,y in zip(a,b,strict=True)]
+              ctrl=[x-y for x,y in zip(c,d,strict=True)]
+              delta=[x-y for x,y in zip(saved,ctrl,strict=True)]
+              print('RESULT',label,grouped,read,'median ms ABCD',summary(cols),'paired medians auto,explicit,net ms',summary([saved,ctrl,delta]),'paired percent saved auto,explicit',summary([positive_gain(a,b),positive_gain(c,d)]),'faster auto,explicit,net',[sum(t>0 for t in v)for v in (saved,ctrl,delta)],'of 24')
+              print('RAW',label,grouped,read,[[round(t,4)for t in arr]for arr in cols])
+          nexports=nfiles=0
+          cases=[('nci','Data/NCI/first_200.props.sdf',200,'NUM_RINGS','AMW'),
+                 ('sol','Docs/Book/data/solubility.test.sdf',257,'SOL_classification','SOL')]
+          for label,src,nrows,by,key in cases:
+              def load():
+                  return pt.LoadSDF(src,autoConvertStrings=True)
+              frame=load()
+              props=list(frame.select_dtypes(include=['integer','floating']).columns)
+              assert len(frame)==nrows and key in props and frame.index.is_unique and not frame[by].isna().any()
+              print('INPUT',src,frame.shape,len(props),props)
+              if label=='nci':assert len(props)==12 and frame[by].nunique()==6
+              for grouped in (False,True):
+                  def groups(df):
+                      return df.groupby(by,sort=True) if grouped else [(None,df)]
+                  parts=[p for _,p in groups(frame)]
+                  paths=[Path(f'measured-{label}-{grouped}-{i}.sdf')for i in range(len(parts))]
+                  expected=[]
+                  for p,dst in zip(parts,paths,strict=True):
+                      before(p,str(dst),idName='RowID',properties=props)
+                      raw=dst.read_bytes()
+                      assert raw.count(b'$$$$')==len(p)
+                      expected.append(raw)
+                      mols=list(Chem.SDMolSupplier(str(dst)))
+                      for m,idx in zip(mols,p.index,strict=True):
+                          assert m is not None and m.GetProp('_Name')==str(idx)
+                          assert list(m.GetPropNames())==props
+                          assert math.isclose(float(m.GetProp(key)),float(frame.at[idx,key]),rel_tol=1e-14,abs_tol=1e-14)
+                  assert sum(map(len,parts))==nrows
+                  methods={'A':(before,True),'B':(after,True),'C':(before,False),'D':(after,False)}
+                  counts={}
+                  for k,(fn,auto) in methods.items():
+                      counts[k]=sum(count_direct(fn,p,auto,dst,props) for p,dst in zip(parts,paths,strict=True))
+                      assert [x.read_bytes() for x in paths]==expected
+                  assert counts['A']>counts['B']==len(parts) and counts['C']==counts['D']==0
+                  print('CALLS',label,grouped,counts,'rows',sum(map(len,parts)),'tags',len(props))
+                  for read in (False,True):
+                      times={k:[] for k in methods}
+                      orders=list(itertools.permutations('ABCD'))
+                      random.Random(47).shuffle(orders)
+                      for n,order in enumerate(['ABCD','DCBA']+orders):
+                          for k in order:
+                              fn,auto=methods[k]
+                              for dst in paths:dst.unlink()
+                              gc.collect()
+                              start=time.perf_counter_ns()
+                              table=load() if read else frame
+                              for i,(_,part) in enumerate(groups(table)):
+                                  fn(part,str(paths[i]),idName='RowID',properties=None if auto else props,allNumeric=auto)
+                              elapsed=(time.perf_counter_ns()-start)*1e-6
+                              assert [x.read_bytes() for x in paths]==expected,(label,grouped,read,k,n)
+                              del table,part
+                              nexports+=1
+                              nfiles+=len(expected)
+                              if n>=2:times[k].append(elapsed)
+                      assert all(len(v)==24 for v in times.values())
+                      report(label,grouped,read,times)
+          print('PASS',nexports,'exports and',nfiles,'files including warmups matched the parent explicit tags')
+          assert nexports==832
+          PY
+          git diff --exit-code HEAD -- rdkit/Chem/PandasTools.py
