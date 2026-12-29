@@ -1,0 +1,161 @@
+name: Compare WriteSDF on pandas 2 and 3 in alternating processes on one runner
+on:
+  push:
+    branches: ['verify/sdf-grouped-pandas-pair-30251e0']
+permissions:
+  contents: read
+jobs:
+  write:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      PYTHONDONTWRITEBYTECODE: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 30251e0fe27e277ca7bde2997af684b65c932603
+          path: source
+          fetch-depth: 2
+          sparse-checkout: |
+            rdkit/Chem
+            Data/NCI
+            Docs/Book/data
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Check exact parent and Python source
+        run: |
+          set -euo pipefail
+          git -C source log -2 --format=%H
+          test "$(git -C source rev-parse HEAD)" = 30251e0fe27e277ca7bde2997af684b65c932603
+          test "$(git -C source rev-parse HEAD^)" = 5d02c270e43ee4ed26cb16a37e06096587a721b4
+          git -C source diff --check HEAD^ HEAD
+          git -C source diff HEAD^ HEAD
+          git -C source show HEAD^:rdkit/Chem/PandasTools.py > old.py
+          python -m pip install rdkit==2026.9.3 numpy==2.6.0 ipython openpyxl xlsxwriter python-dateutil pytz tzdata
+          for p in 2.3.3 3.1.2; do
+            python -m pip install --no-deps --target="env-$p" "pandas==$p"
+            PYTHONPATH="$PWD/env-$p" python -m pip check
+          done
+          python - <<'PY'
+          from pathlib import Path
+          import shutil
+          from rdkit import Chem
+          for name in ['PandasTools.py','PandasPatcher.py']:
+              shutil.copyfile(Path('source/rdkit/Chem',name),Path(Chem.__file__).parent/name)
+          PY
+
+      - name: Check 200 NCI molecules and compare automatic and explicit property selection
+        run: |
+          set -euo pipefail
+          cat > bench.py <<'PY'
+          import ast, gc, io, itertools, json, math, random, sys, time
+          from pathlib import Path
+          import numpy as np, pandas as pd, rdkit
+          from rdkit import Chem
+          from rdkit.Chem import PandasTools as pt
+          version,round_id=sys.argv[1:]
+          print('VERSIONS',sys.version.split()[0],rdkit.__version__,pd.__version__,np.__version__,pd.__file__)
+          print('CPU', next(s for s in Path('/proc/cpuinfo').read_text().splitlines()if 'model name' in s))
+          assert pd.__version__==version and np.__version__=='2.6.0' and rdkit.__version__=='2026.09.3'
+          assert Path(pd.__file__).resolve().is_relative_to(Path('env-'+version).resolve())
+          source=Path('source/rdkit/Chem/PandasTools.py')
+          assert Path(pt.__file__).read_bytes()==source.read_bytes()
+          old=ast.parse(Path('old.py').read_text())
+          updated=ast.parse(source.read_text())
+          body=[]
+          for mod in [old,updated]:
+              func,=[node for node in mod.body if isinstance(node,ast.FunctionDef) and node.name=='WriteSDF']
+              mod.body.remove(func)
+              body.append(func)
+          assert ast.dump(old)==ast.dump(updated)
+          scope=vars(pt).copy()
+          exec(compile(ast.Module(body=body[:1],type_ignores=[]),'old.py','exec'),scope)
+          before=scope['WriteSDF']
+          after=pt.WriteSDF
+          assert before.__defaults__==after.__defaults__
+          print('CHECKED',before.__code__.co_filename,after.__code__.co_filename)
+          def load():
+              return pt.LoadSDF('source/Data/NCI/first_200.props.sdf',autoConvertStrings=True)
+          frame=load()
+          parts=[group for _,group in frame.groupby('NUM_RINGS')]
+          props=list(frame.select_dtypes(include=['integer','floating']).columns)
+          assert frame.shape==(200,21) and len(props)==12 and len(parts)==6
+          print('NCI',frame.shape,props,'sizes',[len(part) for part in parts])
+          gold=[]
+          for part in parts:
+              out=io.StringIO()
+              before(part,out,idName='RowID',properties=props)
+              raw=out.getvalue().encode()
+              gold.append(raw)
+              mols=list(Chem.ForwardSDMolSupplier(io.BytesIO(raw)))
+              for mol,idx in zip(mols,part.index,strict=True):
+                  assert mol.GetProp('_Name')==str(idx) and list(mol.GetPropNames())==props
+                  assert math.isclose(float(mol.GetProp('AMW')),float(frame.at[idx,'AMW']),rel_tol=1e-14,abs_tol=1e-14)
+          methods={'A':(before,True),'B':(after,True),'C':(before,False),'D':(after,False)}
+          dct={}
+          for k,(writer,auto) in methods.items():
+              calls=[]
+              def profile(f,evt,arg):
+                  if evt=='call' and f.f_code is pd.DataFrame.dtypes.fget.__code__ and f.f_back.f_code is writer.__code__:calls.append(1)
+              sys.setprofile(profile)
+              for part in parts:writer(part,io.StringIO(),idName="RowID",allNumeric=auto,properties=None if auto else props)
+              sys.setprofile(None)
+              dct[k]=len(calls)
+          print('DTYPES',dct)
+          assert dct==dict(A=234,B=6,C=0,D=0)
+          def single(writer,auto,files):
+              table=load()
+              buffers=[]
+              for i,(_,part) in enumerate(table.groupby('NUM_RINGS')):
+                  out=f'group-{i}.sdf' if files else io.StringIO()
+                  if auto:writer(part,out,idName="RowID",allNumeric=True)
+                  else:writer(part,out,idName="RowID",properties=props)
+                  buffers.append(out)
+              return buffers
+          orders=list(itertools.permutations('ABCD'))
+          random.Random(11+int(round_id)).shuffle(orders)
+          results={}
+          for files in ([False,True] if round_id=='1' else [True,False]):
+              data={k:[] for k in methods}
+              for n,order in enumerate(['ABCD','DCBA']+orders):
+                  for k in order:
+                      writer,auto=methods[k]
+                      if files:
+                          for i in range(6):Path(f'group-{i}.sdf').unlink(missing_ok=True)
+                      gc.collect()
+                      gc.disable()
+                      start=time.perf_counter_ns()
+                      outs=single(writer,auto,files)
+                      elapsed=(time.perf_counter_ns()-start)*1e-6
+                      gc.enable()
+                      observed=[Path(x).read_bytes() if files else x.getvalue().encode() for x in outs]
+                      assert observed==gold,(n,k,files)
+                      del outs
+                      if n>=0:data[k].append(elapsed)
+              results['disk' if files else 'StringIO']=data
+          print('PASS',version,round_id,'208 timed exports in six parts, including 16 warmups')
+          Path('run-'+version+'-'+round_id+'.json').write_text(json.dumps(results))
+          PY
+          for pair in 2.3.3:1 3.1.2:1 3.1.2:2 2.3.3:2; do
+            version="${pair%:*}"
+            PYTHONPATH="$PWD/env-$version" python -B -u bench.py "$version" "${pair#*:}"
+          done
+          python -B -u - <<'PY'
+          from pathlib import Path
+          from statistics import median
+          import json
+          for v in ['2.3.3','3.1.2']:
+              rows=[json.loads(Path('run-'+v+'-'+r+'.json').read_text()) for r in ['1','2']]
+              for file in ['StringIO','disk']:
+                  for cases in ['AB','CD']:
+                      for indices in [[0],[1],[0,1]]:
+                          a,b=([x for i in indices for x in rows[i][file][k]]for k in cases)
+                          assert len(a)==len(b)==24*len(indices)
+                          print('RESULT',v,file,cases,str(indices),'ms',round(median(a),3),round(median(b),3),'paired %',round(median(100*(1-y/x) for x,y in zip(a,b)),3),'faster',sum(y<x for x,y in zip(a,b)),'of',len(a))
+                  for i,trial in enumerate(rows):
+                      print('RAW',v,file,i+1,{k:[round(x,4) for x in arr] for k,arr in trial[file].items()})
+          PY
+          git -C source diff --exit-code HEAD -- rdkit/Chem/PandasTools.py
