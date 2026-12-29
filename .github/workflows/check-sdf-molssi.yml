@@ -1,0 +1,198 @@
+name: Verify WriteSDF on the MolSSI amino acid table and check a short reproducer
+on:
+  push:
+    branches: ['verify/sdf-molssi-30251e0']
+permissions:
+  contents: read
+jobs:
+  write:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas: ['pandas==2.3.3','pandas==3.1.2']
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      PYTHONDONTWRITEBYTECODE: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 30251e0fe27e277ca7bde2997af684b65c932603
+          path: source
+          fetch-depth: 2
+          sparse-checkout: |
+            rdkit/Chem
+            Data/NCI
+            Docs/Book/data
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Check exact parent and Python source
+        run: |
+          set -eu
+          git -C source log -2 --format=%H
+          test "$(git -C source rev-parse HEAD)" = 30251e0fe27e277ca7bde2997af684b65c932603
+          test "$(git -C source rev-parse HEAD^)" = 5d02c270e43ee4ed26cb16a37e06096587a721b4
+          git -C source diff --check HEAD^ HEAD
+          git -C source diff HEAD^ HEAD
+          git -C source show HEAD^:rdkit/Chem/PandasTools.py > old.py
+          python -m pip install rdkit==2026.9.3 '${{ matrix.pandas }}' ipython openpyxl xlsxwriter yapf==0.43.0
+          python - <<'PY'
+          from pathlib import Path
+          import shutil
+          from rdkit import Chem
+          for name in ['PandasTools.py','PandasPatcher.py']:
+              shutil.copyfile(Path('source/rdkit/Chem',name),Path(Chem.__file__).parent/name)
+          PY
+      - name: Run the upstream PandasTools tests before and after
+        run: |
+          python -u - <<'PY'
+          from pathlib import Path
+          import shutil,sys,subprocess
+          from rdkit import Chem
+          src=Path('source/rdkit/Chem')
+          for f in (Path('old.py'),src/'PandasTools.py'):
+              print('CONTROL testing',f)
+              shutil.copyfile(f,Path(Chem.__file__).parent/'PandasTools.py')
+              subprocess.run([sys.executable,'-B','-c',"""
+          import runpy
+          from pathlib import Path
+          from rdkit import RDConfig
+          RDConfig.RDCodeDir = str(Path('source/rdkit').resolve())
+          from rdkit.Chem import PandasTools
+          assert Path(PandasTools.__file__).read_bytes()==Path('%s').read_bytes()
+          runpy.run_path('source/rdkit/Chem/UnitTestPandasTools.py',run_name='__main__')
+          """ % f],check=True)
+          PY
+
+      - name: Test the short NCI reproducer against both PandasTools modules
+        run: |
+          set -euo pipefail
+          ln -s source/Data Data
+          cat > quick.py <<'PY'
+          from io import StringIO
+          from statistics import median
+          from timeit import repeat
+          from rdkit.Chem import PandasTools as pt
+
+          def run():
+              df = pt.LoadSDF('Data/NCI/first_200.props.sdf', autoConvertStrings=True)
+              for _, part in df.groupby('NUM_RINGS'):
+                  pt.WriteSDF(part, StringIO(), idName='RowID', allNumeric=True)
+
+          run()
+          print(pt.__file__, median(repeat(run, number=1, repeat=11)) * 1000, 'ms')
+          PY
+          python -B - <<'PY'
+          from pathlib import Path
+          from rdkit import Chem
+          import shutil,subprocess,sys
+          module=Path(Chem.__file__).parent/'PandasTools.py'
+          for f in (Path('old.py'),Path('source/rdkit/Chem/PandasTools.py')):
+              shutil.copyfile(f,module)
+              print('QUICK',f,flush=True)
+              subprocess.run([sys.executable,'-B','-c',"from pathlib import Path; from rdkit.Chem import PandasTools as pt; assert Path(pt.__file__).read_bytes()==Path('%s').read_bytes(); exec(Path('quick.py').read_text())"%f],check=True)
+          PY
+      - name: Check the MolSSI ACS 2023 exercise with explicit plus automatic tags
+        run: |
+          set -euo pipefail
+          # Data and exercise from https://github.com/MolSSI-Education/acs-2023-notebooks/blob/a548459260b936de6e6ab7a324075f23a0b8c1fd/supplemental_PandasTools.ipynb
+          curl --fail --silent --show-error --location --retry 3 'https://raw.githubusercontent.com/MolSSI-Education/acs-2023-notebooks/a548459260b936de6e6ab7a324075f23a0b8c1fd/data/amino_acids/amino_acids-nat20.sdf' -o amino_acids-nat20.sdf
+          test "$(wc -c < amino_acids-nat20.sdf)" = 19654
+          python -B -u - <<'PY'
+          from pathlib import Path
+          import ast, gc, io, itertools, math, random, re, statistics, sys, time
+          import numpy as np, pandas as pd, rdkit
+          from rdkit import Chem
+          from rdkit.Chem import PandasTools as pt, Descriptors
+          print('VERSIONS', sys.version.split()[0], rdkit.__version__,pd.__version__,np.__version__)
+          print('CPU', next(s for s in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in s))
+          src=Path('source/rdkit/Chem/PandasTools.py')
+          assert Path(pt.__file__).read_bytes()==src.read_bytes()
+          old=Path('old.py').read_text()
+          scope=vars(pt).copy()
+          func=next(node for node in ast.parse(old).body if isinstance(node,ast.FunctionDef) and node.name=='WriteSDF')
+          exec(compile(ast.Module(body=[func],type_ignores=[]),'old.py','exec'),scope)
+          before=scope['WriteSDF']
+          after=pt.WriteSDF
+          assert before.__code__.co_filename=='old.py'
+          print('WRITERS',before.__code__.co_filename,after.__code__.co_filename)
+          source=Path('amino_acids-nat20.sdf')
+          names='Ala Arg Asn Asp Cys Gln Glu Gly His Ile Leu Lys Met Phe Pro Ser Thr Trp Tyr Val'.split()
+          props=['MolWt','TPSA','NumHeavyAtoms']
+          fns=[Descriptors.MolWt,Descriptors.TPSA,Descriptors.HeavyAtomCount]
+          def load():
+              table=pt.LoadSDF(str(source),strictParsing=False,smilesName='SMILES',isomericSmiles=True,includeFingerprints=True)
+              for name,fn in zip(props,fns,strict=True):
+                  table[name]=table.ROMol.apply(fn)
+              return table
+          frame=load()
+          print('INPUT',frame.shape,list(frame.columns),list(frame.ID))
+          assert list(frame.ID)==names and list(frame.columns)==['ID','SMILES','ROMol']+props
+          def write(fn,table,automatic):
+              requested=list(table.columns)
+              if not automatic:
+                  requested.extend(props)
+              original=requested.copy()
+              fn(table,'amino_acids-data.sdf',properties=requested,allNumeric=automatic)
+              return requested,original
+          path=Path('amino_acids-data.sdf')
+          write(before,frame,False)
+          gold=path.read_bytes()
+          labels=['ID','SMILES']+props+props
+          records=gold.decode().split('$$$$')[:-1]
+          assert len(records)==20 and gold.count(b'$$$$')==20
+          for idx,record in enumerate(records):
+              fields=re.findall(r'^>\s*<([^>]+)>[^\n]*\n([^\n]*)',record,re.M)
+              assert [k for k,v in fields]==labels,fields
+              assert fields[0][1]==names[idx] and fields[1][1]==frame.iloc[idx].SMILES
+              assert fields[2:5]==fields[5:]
+              for (key,val),fn in zip(fields[2:5],fns,strict=True):
+                  assert math.isclose(float(val),fn(frame.iloc[idx].ROMol),rel_tol=1e-12)
+              if not idx:print('FIRST',fields)
+          mols=list(Chem.ForwardSDMolSupplier(io.BytesIO(gold)))
+          assert len(mols)==20
+          for m,idx in zip(mols,range(20),strict=True):
+              assert m.GetProp('_Name')==names[idx]
+              assert Chem.MolToSmiles(m)==frame.iloc[idx].SMILES
+          print('TAGS',labels,len(records)*len(labels),'title, structure, counts and both copies checked')
+          methods={'A':(before,True),'B':(after,True),'C':(before,False),'D':(after,False)}
+          counts={}
+          for k,(fn,auto) in methods.items():
+              calls=[]
+              def count(f,evt,arg):
+                  if evt=='call' and f.f_code is pd.DataFrame.dtypes.fget.__code__ and f.f_locals.get('self')is frame:
+                      if f.f_back.f_code is fn.__code__ or f.f_back.f_code.co_name=='<listcomp>': calls.append(1)
+              sys.setprofile(count)
+              selected,before_list=write(fn,frame,auto)
+              sys.setprofile(None)
+              assert selected==before_list and path.read_bytes()==gold
+              counts[k]=len(calls)
+          print('DTYPES',counts)
+          assert counts['A']>counts['B']==1 and counts['C']==counts['D']==0
+          for read in (False,True):
+              times={k:[]for k in methods}
+              orders=list(itertools.permutations('ABCD'))
+              random.Random(19).shuffle(orders)
+              for step,order in enumerate(['ABCD','DCBA']+orders):
+                  for k in order:
+                      fn,auto=methods[k]
+                      path.unlink()
+                      gc.collect()
+                      start=time.perf_counter_ns()
+                      table=load() if read else frame
+                      selected,before_list=write(fn,table,auto)
+                      elapsed=(time.perf_counter_ns()-start)*1e-6
+                      assert selected==before_list and path.read_bytes()==gold
+                      del table
+                      if step>=2:times[k].append(elapsed)
+              for m,n in [('A','B'),('C','D')]:
+                  a,b=times[m],times[n]
+                  assert len(a)==len(b)==24
+                  print('RESULT',read,m+n,'ms',round(statistics.median(a),4),round(statistics.median(b),4),'paired %',round(statistics.median(100*(1-y/x) for x,y in zip(a,b)),3),'faster',sum(y<x for x,y in zip(a,b)),'of 24')
+              print('RAW',read,{k:[round(v,4)for v in r]for k,r in times.items()})
+          print('MATCH 208 timed exports including warmups vs explicit parent, bytes',len(gold))
+          PY
+          git -C source diff --exit-code HEAD -- rdkit/Chem/PandasTools.py rdkit/Chem/UnitTestPandasTools.py
