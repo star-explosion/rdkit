@@ -1,0 +1,191 @@
+name: Check single and grouped WriteSDF exports to SDF and gzip at default GC settings
+on:
+  push:
+    branches: ['verify/sdf-default-files-a99ceab']
+permissions:
+  contents: read
+jobs:
+  exports:
+    if: github.repository == 'star-explosion/rdkit'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      PYTHONDONTWRITEBYTECODE: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: a99ceab6d96d45cef09c320b8cbcbb73ab02257f
+          path: source
+          fetch-depth: 2
+          sparse-checkout: |
+            rdkit/Chem
+            Data/NCI
+            Docs/Book/data
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Check exact parent and Python source
+        run: |
+          set -euo pipefail
+          git -C source log -2 --format=%H
+          test "$(git -C source rev-parse HEAD)" = a99ceab6d96d45cef09c320b8cbcbb73ab02257f
+          test "$(git -C source rev-parse HEAD^)" = 2e30bdab1c202f3639c4feae90523c4779dcc915
+          test "$(git -C source diff --name-only HEAD^ HEAD)" = "rdkit/Chem/PandasTools.py"
+          git -C source diff --check HEAD^ HEAD
+          git -C source diff HEAD^ HEAD
+          git -C source show HEAD^:rdkit/Chem/PandasTools.py > old.py
+          python -m pip install rdkit==2026.9.3 numpy==2.6.0 ipython openpyxl xlsxwriter python-dateutil pytz tzdata
+          for p in 2.3.3 3.1.2; do
+            python -m pip install --no-deps --target="env-$p" "pandas==$p"
+            PYTHONPATH="$PWD/env-$p" python -m pip check
+          done
+          python - <<'PY'
+          from pathlib import Path
+          import shutil
+          from rdkit import Chem
+          for name in ['PandasTools.py','PandasPatcher.py']:
+              shutil.copyfile(Path('source/rdkit/Chem',name),Path(Chem.__file__).parent/name)
+          PY
+
+      - name: Check PandasTools on both revisions and both pandas versions
+        run: |
+          set -euo pipefail
+          for version in 2.3.3 3.1.2; do
+            for filename in old.py source/rdkit/Chem/PandasTools.py; do
+              PYTHONPATH="$PWD/env-$version" python -B -u - "$filename" "$version" <<'PY'
+          from pathlib import Path
+          import shutil, sys, subprocess
+          from rdkit import Chem
+          name,v=sys.argv[1:]
+          shutil.copyfile(name,Path(Chem.__file__).parent/'PandasTools.py')
+          print('TEST_SOURCE',name,v)
+          subprocess.run([sys.executable,'-B','-c',"""
+          import runpy, sys, pandas
+          from pathlib import Path
+          from rdkit import RDConfig
+          RDConfig.RDCodeDir=str(Path('source/rdkit').resolve())
+          from rdkit.Chem import PandasTools
+          name,v=sys.argv[1:]
+          assert Path(PandasTools.__file__).read_bytes()==Path(name).read_bytes()
+          assert pandas.__version__==v
+          sys.argv=['UnitTestPandasTools.py','-v']
+          runpy.run_path('source/rdkit/Chem/UnitTestPandasTools.py',run_name='__main__')
+          """,name,v],check=True)
+          PY
+            done
+          done
+      - name: Compare uncompressed and gzip output in fresh interpreters
+        run: |
+          set -euo pipefail
+          cat > worker.py <<'PY'
+          import gc, gzip, io, json, math, sys, time
+          from pathlib import Path
+          import numpy as np, pandas as pd, rdkit
+          from rdkit import Chem
+          from rdkit.Chem import PandasTools as pt
+
+          version, name, step = sys.argv[1:]
+          root = Path('results') / version
+          assert gc.isenabled() and pd.__version__ == version
+          assert np.__version__ == '2.6.0' and rdkit.__version__ == '2026.09.3'
+          assert Path(pt.__file__).read_bytes() == Path(name).read_bytes()
+          assert ('dtypes' in (pt.WriteSDF.__code__.co_varnames+pt.WriteSDF.__code__.co_cellvars)) == (name != 'old.py')
+          assert Path(pd.__file__).resolve().is_relative_to(Path('env-'+version).resolve())
+          source = 'source/Data/NCI/first_200.props.sdf'
+
+          def export(grouped, compressed):
+              frame = pt.LoadSDF(source, autoConvertStrings=True)
+              groups = frame.groupby('NUM_RINGS') if grouped else [(None,frame)]
+              files = []
+              for i, (_, part) in enumerate(groups):
+                  path = root / ('part-%d.sdf%s' % (i,'.gz' if compressed else ''))
+                  pt.WriteSDF(part, str(path), idName='RowID', allNumeric=True)
+                  files.append(path)
+              return files
+
+          if step == 'reference':
+              assert name == 'old.py'
+              root.mkdir(parents=True)
+              frame = pt.LoadSDF(source, autoConvertStrings=True)
+              props = list(frame.select_dtypes(include=['integer','floating']).columns)
+              assert frame.shape == (200,21) and len(props) == 12
+              for grouped in (0,1):
+                  groups = list(frame.groupby('NUM_RINGS')) if grouped else [(None,frame)]
+                  assert [len(g) for _,g in groups] == ([36,67,62,25,9,1] if grouped else [200])
+                  for i, (_, part) in enumerate(groups):
+                      buf = io.StringIO()
+                      pt.WriteSDF(part, buf, idName='RowID', properties=props)
+                      raw = buf.getvalue().encode()
+                      (root / f'gold-{grouped}-{i}').write_bytes(raw)
+                      rows = Chem.ForwardSDMolSupplier(io.BytesIO(raw))
+                      for mol, idx in zip(rows,part.index,strict=True):
+                          assert mol.GetProp('_Name') == str(idx) and list(mol.GetPropNames()) == props
+                          for tag in props:
+                              x,y = float(mol.GetProp(tag)),float(frame.at[idx,tag])
+                              assert (math.isnan(x) and math.isnan(y)) or math.isclose(x,y,rel_tol=1e-14,abs_tol=1e-14), (idx,tag,x,y)
+              print('REFERENCE',version,sys.version.split()[0],np.__version__,rdkit.__version__,'200 rows, 12 numeric tags, 1 and 6 files')
+          else:
+              modes = [(0,0),(1,0),(0,1),(1,1)]
+              n = int(step)
+              order = modes[n%4:] + modes[:n%4]
+              result = {}
+              for repeat in (0,1):
+                  for grouped, compressed in order:
+                      assert gc.isenabled()
+                      start = time.perf_counter_ns()
+                      paths = export(grouped,compressed)
+                      elapsed = (time.perf_counter_ns()-start)/1e6
+                      assert len(paths) == (6 if grouped else 1)
+                      for i, path in enumerate(paths):
+                          raw = path.read_bytes()
+                          if compressed:
+                              assert raw.startswith(b'\x1f\x8b')
+                              raw = gzip.decompress(raw)
+                          assert raw == (root / f'gold-{grouped}-{i}').read_bytes()
+                          path.unlink()
+                      if repeat:
+                          key = ('six' if grouped else 'one') + ('-gzip' if compressed else '-sdf')
+                          result[key] = elapsed
+              print(json.dumps(result))
+          PY
+          python -Bu - <<'PY'
+          import json, os, shutil, subprocess, sys
+          from pathlib import Path
+          from rdkit import Chem
+          from statistics import median
+
+          print('CPU',next(x for x in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in x))
+          names = ['old.py','source/rdkit/Chem/PandasTools.py']
+          target = Path(Chem.__file__).parent / 'PandasTools.py'
+          assert target.read_bytes()==Path(names[1]).read_bytes()
+          versions = ['2.3.3','3.1.2']
+          times = {v:{} for v in versions}
+
+          def run(v,k,step):
+              shutil.copyfile(names[k],target)
+              env = dict(os.environ,PYTHONPATH=str(Path('env-'+v).resolve()),PYTHONHASHSEED='91')
+              return subprocess.check_output([sys.executable,'-B','worker.py',v,names[k],str(step)],env=env,text=True,timeout=60).strip().splitlines()[-1]
+
+          for v in versions:
+              print(run(v,0,'reference'))
+          for n in range(12):
+              for v in (versions if n%2==0 else versions[::-1]):
+                  first = (n%2+n//4+(v==versions[1]))%2
+                  for k in (first,1-first):
+                      row = json.loads(run(v,k,n))
+                      assert len(row)==4
+                      for key,value in row.items():
+                          times[v].setdefault(key,[[],[]])[k].append(value)
+                  print('CHECKED',n,v,'both versions, four modes twice')
+          for v in versions:
+              assert len(times[v])==4
+              for key,(a,b) in sorted(times[v].items()):
+                  assert len(a)==len(b)==12 and min(a+b)>0
+                  print('RAW',v,key,json.dumps([a,b]))
+                  print('RESULT',v,key,'medians',median(a),median(b),'paired percent',median(100*(1-y/x) for x,y in zip(a,b)),'wins',sum(y<x for x,y in zip(a,b)))
+          shutil.copyfile(names[1],target)
+          print('MATCH 48 timing processes, 384 load and write calls, 1344 files checked, including warm-ups')
+          PY
+          git -C source diff --exit-code HEAD -- rdkit/Chem Data/NCI
