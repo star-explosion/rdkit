@@ -1,0 +1,255 @@
+name: Check both Python revisions on CPython 3.12 and 3.14 with default GC and one or six SDF files
+on:
+  push:
+    branches: ['verify/sdf-default-87d3e0d']
+permissions:
+  contents: read
+jobs:
+  write:
+    if: github.repository == 'star-explosion/rdkit'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.14']
+    timeout-minutes: 12
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      PYTHONDONTWRITEBYTECODE: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2c66ea31562f27db7aac78b4f0969c1106bcff93
+          path: source
+          fetch-depth: 2
+          sparse-checkout: |
+            rdkit/Chem
+            Data/NCI
+            Docs/Book/data
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Check exact parent and Python source
+        run: |
+          set -euo pipefail
+          git -C source log -2 --format=%H
+          test "$(git -C source rev-parse HEAD)" = 2c66ea31562f27db7aac78b4f0969c1106bcff93
+          test "$(git -C source rev-parse HEAD^)" = 87d3e0d91ca4167ca6d2e9291a41adf67fa61b19
+          git -C source diff --check HEAD^ HEAD
+          git -C source diff HEAD^ HEAD
+          git -C source show HEAD^:rdkit/Chem/PandasTools.py > old.py
+          python -m pip install --only-binary=rdkit,numpy rdkit==2026.9.3 numpy==2.6.0 ipython openpyxl xlsxwriter python-dateutil pytz tzdata
+          for p in 2.3.3 3.1.2; do
+            python -m pip install --no-deps --target="env-$p" "pandas==$p"
+            PYTHONPATH="$PWD/env-$p" python -m pip check
+          done
+          python - <<'PY'
+          from pathlib import Path
+          import shutil
+          from rdkit import Chem
+          for name in ['PandasTools.py','PandasPatcher.py']:
+              shutil.copyfile(Path('source/rdkit/Chem',name),Path(Chem.__file__).parent/name)
+          PY
+
+      - name: Check PandasTools on both revisions and both pandas versions
+        run: |
+          set -euo pipefail
+          for version in 2.3.3 3.1.2; do
+            for filename in old.py source/rdkit/Chem/PandasTools.py; do
+              PYTHONPATH="$PWD/env-$version" python -B -u - "$filename" "$version" <<'PY'
+          from pathlib import Path
+          import shutil, sys, subprocess
+          from rdkit import Chem
+          name,v=sys.argv[1:]
+          shutil.copyfile(name,Path(Chem.__file__).parent/'PandasTools.py')
+          print('TEST_SOURCE',name,v)
+          subprocess.run([sys.executable,'-B','-c',"""
+          import runpy, sys, pandas
+          from pathlib import Path
+          from rdkit import RDConfig
+          RDConfig.RDCodeDir=str(Path('source/rdkit').resolve())
+          from rdkit.Chem import PandasTools
+          name,v=sys.argv[1:]
+          assert Path(PandasTools.__file__).read_bytes()==Path(name).read_bytes()
+          assert pandas.__version__==v
+          sys.argv=['UnitTestPandasTools.py','-v']
+          runpy.run_path('source/rdkit/Chem/UnitTestPandasTools.py',run_name='__main__')
+          """,name,v],check=True)
+          PY
+            done
+          done
+      - name: Check 200 NCI molecules and compare automatic and explicit property selection
+        run: |
+          set -euo pipefail
+          cat > bench.py <<'PY'
+          import ast, gc, io, itertools, json, math, random, sys, time
+          from pathlib import Path
+          import numpy as np, pandas as pd, rdkit
+          from rdkit import Chem
+          from rdkit.Chem import PandasTools as pt
+          version,round_id=sys.argv[1:]
+          assert sys.version_info[:2]==tuple(map(int, '${{ matrix.python }}'.split('.'))) and gc.isenabled()
+          print("DEFAULT_GC",gc.get_threshold())
+          print('VERSIONS',sys.version.split()[0],rdkit.__version__,pd.__version__,np.__version__,pd.__file__)
+          print('CPU', next(s for s in Path('/proc/cpuinfo').read_text().splitlines()if 'model name' in s))
+          assert pd.__version__==version and np.__version__=='2.6.0' and rdkit.__version__=='2026.09.3'
+          assert Path(pd.__file__).resolve().is_relative_to(Path('env-'+version).resolve())
+          source=Path('source/rdkit/Chem/PandasTools.py')
+          assert Path(pt.__file__).read_bytes()==source.read_bytes()
+          old=ast.parse(Path('old.py').read_text())
+          updated=ast.parse(source.read_text())
+          body=[]
+          for mod in [old,updated]:
+              func,=[node for node in mod.body if isinstance(node,ast.FunctionDef) and node.name=='WriteSDF']
+              mod.body.remove(func)
+              body.append(func)
+          assert ast.dump(old)==ast.dump(updated)
+          scope=vars(pt).copy()
+          exec(compile(ast.Module(body=body[:1],type_ignores=[]),'old.py','exec'),scope)
+          before=scope['WriteSDF']
+          after=pt.WriteSDF
+          assert before.__defaults__==after.__defaults__
+          print('CHECKED',before.__code__.co_filename,after.__code__.co_filename)
+          def load():
+              return pt.LoadSDF('source/Data/NCI/first_200.props.sdf',autoConvertStrings=True)
+          frame=load()
+          parts=[group for _,group in frame.groupby('NUM_RINGS')]
+          props=list(frame.select_dtypes(include=['integer','floating']).columns)
+          assert frame.shape==(200,21) and len(props)==12 and len(parts)==6
+          print('NCI',frame.shape,props,'sizes',[len(part) for part in parts])
+          gold=[]
+          for part in parts:
+              out=io.StringIO()
+              before(part,out,idName='RowID',properties=props)
+              raw=out.getvalue().encode()
+              gold.append(raw)
+              mols=list(Chem.ForwardSDMolSupplier(io.BytesIO(raw)))
+              for mol,idx in zip(mols,part.index,strict=True):
+                  assert mol.GetProp('_Name')==str(idx) and list(mol.GetPropNames())==props
+                  assert math.isclose(float(mol.GetProp('AMW')),float(frame.at[idx,'AMW']),rel_tol=1e-14,abs_tol=1e-14)
+          methods={'A':(before,True),'B':(after,True),'C':(before,False),'D':(after,False)}
+          dct={}
+          for k,(writer,auto) in methods.items():
+              calls=[]
+              def profile(f,evt,arg):
+                  if evt=='call' and f.f_code is pd.DataFrame.dtypes.fget.__code__ and f.f_back.f_code is writer.__code__:calls.append(1)
+              sys.setprofile(profile)
+              for part in parts:writer(part,io.StringIO(),idName="RowID",allNumeric=auto,properties=None if auto else props)
+              sys.setprofile(None)
+              dct[k]=len(calls)
+          print('DTYPES',dct)
+          assert dct==dict(A=234,B=6,C=0,D=0)
+          whole=io.StringIO()
+          before(frame,whole,idName="RowID",properties=props)
+          whole_bytes=whole.getvalue().encode()
+          checked=list(Chem.ForwardSDMolSupplier(io.BytesIO(whole_bytes)))
+          assert len(checked)==200
+          for mol,idx in zip(checked,frame.index,strict=True):
+              assert mol.GetProp('_Name')==str(idx) and list(mol.GetPropNames())==props
+          def single(writer,auto,grouped):
+              table=load()
+              buffers=[]
+              for i,(_,part) in enumerate(table.groupby('NUM_RINGS') if grouped else [(None,table)]):
+                  out=f'group-{i}.sdf'
+                  if auto:writer(part,out,idName="RowID",allNumeric=True)
+                  else:writer(part,out,idName="RowID",properties=props)
+                  buffers.append(out)
+              return buffers
+          orders=list(itertools.permutations('ABCD'))
+          random.Random(11+int(round_id)).shuffle(orders)
+          results={}
+          for grouped in ([False,True] if round_id=='1' else [True,False]):
+              data={k:[] for k in methods}
+              for n,order in enumerate(['ABCD','DCBA']+orders):
+                  for k in order:
+                      writer,auto=methods[k]
+                      for i in range(6):Path(f'group-{i}.sdf').unlink(missing_ok=True)
+                      assert gc.isenabled()
+                      start=time.perf_counter_ns()
+                      outs=single(writer,auto,grouped)
+                      elapsed=(time.perf_counter_ns()-start)*1e-6
+                      observed=[Path(x).read_bytes() for x in outs]
+                      assert observed==(gold if grouped else [whole_bytes]),(n,k,grouped)
+                      del outs
+                      if n>=2:data[k].append(elapsed)
+              results['grouped' if grouped else 'whole']=data
+          print('PASS',version,round_id,'208 exports, 728 files including 16 warmup exports')
+          Path('run-'+version+'-'+round_id+'.json').write_text(json.dumps(results))
+          PY
+          for pair in 2.3.3:1 3.1.2:1 3.1.2:2 2.3.3:2; do
+            version="${pair%:*}"
+            PYTHONPATH="$PWD/env-$version" python -B -u bench.py "$version" "${pair#*:}"
+          done
+          python -B -u - <<'PY'
+          from pathlib import Path
+          from statistics import median
+          import json
+          for v in ['2.3.3','3.1.2']:
+              rows=[json.loads(Path('run-'+v+'-'+r+'.json').read_text()) for r in ['1','2']]
+              for file in ['whole','grouped']:
+                  for cases in ['AB','CD']:
+                      for indices in [[0],[1],[0,1]]:
+                          a,b=([x for i in indices for x in rows[i][file][k]]for k in cases)
+                          assert len(a)==len(b)==24*len(indices)
+                          print('RESULT',v,file,cases,str(indices),'ms',round(median(a),3),round(median(b),3),'paired %',round(median(100*(1-y/x) for x,y in zip(a,b)),3),'faster',sum(y<x for x,y in zip(a,b)),'of',len(a))
+                  for i,trial in enumerate(rows):
+                      print('RAW',v,file,i+1,{k:[round(x,4) for x in arr] for k,arr in trial[file].items()})
+          PY
+          git -C source diff --exit-code HEAD -- rdkit/Chem/PandasTools.py
+      - name: Check ordered Arrow and nullable properties independently of the timings
+        run: |
+          set -euo pipefail
+          python -m pip install --only-binary=:all: --no-deps --target=arrow pyarrow
+          for version in 2.3.3 3.1.2; do
+            PYTHONPATH="$PWD/env-$version:$PWD/arrow" python -B -u - "$version" <<'PY'
+          from pathlib import Path
+          import ast, sys, io
+          import pandas as pd
+          import pyarrow as pa
+          from rdkit import Chem
+          from rdkit.Chem import PandasTools as pt
+          assert pd.__version__ == sys.argv[1]
+          assert Path(pt.__file__).read_bytes() == Path('source/rdkit/Chem/PandasTools.py').read_bytes()
+          mod = ast.parse(Path('old.py').read_text())
+          fn, = [n for n in mod.body if isinstance(n,ast.FunctionDef) and n.name=='WriteSDF']
+          ns = vars(pt).copy()
+          exec(compile(ast.Module(body=[fn],type_ignores=[]),'old.py','exec'),ns)
+          base = ns['WriteSDF']
+          batch = pt.LoadSDF('source/Data/NCI/first_200.props.sdf',autoConvertStrings=True)
+          assert len(batch)==200
+          for backend in ('numpy_nullable','pyarrow'):
+              d = batch[['AMW','NUM_RINGS']].copy()
+              d.iloc[1,0] = float('nan')
+              d = d.convert_dtypes(dtype_backend=backend)
+              d.insert(1,'has_ring',d['NUM_RINGS'] > 0)
+              d['label'] = pd.Series(['ID'+str(i) for i in range(len(d))],index=d.index).convert_dtypes(dtype_backend=backend)
+              d['ROMol'] = batch['ROMol']
+              assert pd.api.types.is_float_dtype(d['AMW'].dtype) and pd.api.types.is_integer_dtype(d['NUM_RINGS'].dtype)
+              assert pd.api.types.is_bool_dtype(d['has_ring'].dtype) and pd.api.types.is_string_dtype(d['label'].dtype)
+              if backend=='pyarrow':
+                  assert all(isinstance(d[x].dtype,pd.ArrowDtype) for x in ('AMW','NUM_RINGS','has_ring','label'))
+              assert pd.isna(d['AMW'].iloc[1])
+              for extras in ([],['label']):
+                  expected = extras + ['AMW','NUM_RINGS']
+                  for v3 in (False,True):
+                      gold=io.StringIO()
+                      base(d, gold, properties=expected, idName='RowID', forceV3000=v3)
+                      payload=gold.getvalue()
+                      assert ('V3000' if v3 else 'V2000') in payload
+                      for writer in (base,pt.WriteSDF):
+                          output=io.StringIO()
+                          writer(d,output,allNumeric=True,idName='RowID',properties=extras,forceV3000=v3)
+                          assert output.getvalue()==payload
+                      checked=0
+                      for mol,idx in zip(Chem.ForwardSDMolSupplier(io.BytesIO(payload.encode())),d.index,strict=True):
+                          assert mol is not None and mol.GetProp('_Name')==str(idx) and list(mol.GetPropNames())==expected
+                          assert mol.GetProp('NUM_RINGS')==str(d.at[idx,'NUM_RINGS'])
+                          if extras: assert mol.GetProp('label')==d.at[idx,'label']
+                          if checked==1: assert mol.GetProp('AMW')==str(d['AMW'].iloc[1])
+                          checked+=1
+                      assert checked==200
+                      print('VERIFIED_COLUMNS',pd.__version__,pa.__version__,backend,expected,v3,checked,len(payload))
+          PY
+          done
+          git -C source diff --exit-code HEAD -- rdkit/Chem/PandasTools.py
